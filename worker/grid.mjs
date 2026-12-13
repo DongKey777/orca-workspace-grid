@@ -110,7 +110,7 @@ function identity(host, raw) {
     .slice(0, 24);
 }
 
-function inventory(data) {
+function inventory(data, bindings) {
   if (!Array.isArray(data?.agents)) throw failure("action_failed");
   const allowed = new Map();
   const terminals = new Set();
@@ -130,6 +130,7 @@ function inventory(data) {
         ? a.worktreeId.split("::", 1)[0]
         : undefined;
     const projectId = identity(a.hostId, a.projectId ?? a.repoId ?? repository ?? a.repo);
+    bindings.set(id, [a.hostId ?? "local", a.worktreeId, a.agent]);
     allowed.set(id, {
       id,
       title: label(a.title),
@@ -264,6 +265,7 @@ export function createGrid(run, native, live, cli, gridWorkspace, storage, openW
   const receipts = new Map();
   const waiting = new Set();
   let cached, listing;
+  let generation = 0;
   function list(input = {}, signal) {
     validate(input, ["fresh"]);
     if (input.fresh !== undefined && typeof input.fresh !== "boolean")
@@ -276,14 +278,22 @@ export function createGrid(run, native, live, cli, gridWorkspace, storage, openW
       listing = call(["list"])
         .then((data) => sessionAction.overlay(data))
         .then((data) => {
-          const rows = inventory(data);
-          cached = {
-            rows,
-            targets: localTargets(data),
-            runtimeId: data.runtimeId,
-            at: Date.now(),
-            ids: new Set(rows.sessions.map((row) => row.id)),
-          };
+          const bindings = new Map();
+          const rows = inventory(data, bindings);
+          const targets = localTargets(data);
+          // /clear can replace a conversation without replacing its visible tab.
+          // Keep a generation only while the same chat stays continuously present.
+          const owners = new Map();
+          for (const { id } of rows.sessions) {
+            const key = JSON.stringify([
+              data.runtimeId,
+              targets.get(id)?.sessionId,
+              ...bindings.get(id),
+            ]);
+            const previous = cached?.owners.get(id);
+            owners.set(id, previous?.key === key ? previous : { key, generation: ++generation });
+          }
+          cached = { rows, targets, runtimeId: data.runtimeId, at: Date.now(), owners };
           live?.reconcile(data.runtimeId, cached.targets);
           return rows;
         })
@@ -301,7 +311,7 @@ export function createGrid(run, native, live, cli, gridWorkspace, storage, openW
   async function requireChat(id, signal, fresh) {
     check(signal);
     // Repeated reads of a known chat need no full listing between the editor's inventory polls.
-    if (!fresh && !listing && cached?.ids.has(id) && Date.now() - cached.at < READ_CHECK_TTL_MS)
+    if (!fresh && !listing && cached?.owners.has(id) && Date.now() - cached.at < READ_CHECK_TTL_MS)
       return;
     const { sessions } = await list({ fresh }, signal);
     check(signal);
@@ -453,8 +463,22 @@ export function createGrid(run, native, live, cli, gridWorkspace, storage, openW
       ? { id: data.id, version: data.version, unchanged: true }
       : { ...data, ...(older ? { older } : {}) };
   }
+  function checkOwner(id, owner) {
+    const current = cached?.owners.get(id);
+    if (!current) throw failure("not_permitted");
+    if (owner !== current) throw failure("conflict");
+  }
+  // Wait for an inventory refresh already in flight before granting access to
+  // history, attachments or prompts. Never deliver a result from a retired tab.
+  async function deliverCurrent(owner, signal, data, ...args) {
+    while (listing) await listing;
+    check(signal);
+    checkOwner(data.id, owner);
+    return deliver(data, ...args);
+  }
   async function older(input, signal, caller) {
     const { page, target } = await pages.read(input, signal, caller);
+    const owner = cached?.owners.get(input.id);
     const raw = await nativeHistory(
       native,
       target,
@@ -466,7 +490,7 @@ export function createGrid(run, native, live, cli, gridWorkspace, storage, openW
     );
     delete raw.queue;
     const data = history(input.id, raw, 200);
-    const response = deliver(data, target, caller, undefined, true);
+    const response = await deliverCurrent(owner, signal, data, target, caller, undefined, true);
     if (response.older === input.token) delete response.older;
     return response;
   }
@@ -478,21 +502,31 @@ export function createGrid(run, native, live, cli, gridWorkspace, storage, openW
     }
     if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw failure("invalid_params");
     await requireChat(id, signal, false);
-    const target = cached?.targets.get(id);
+    const owner = cached?.owners.get(id);
+    if (!owner) throw failure("not_permitted");
+    const target = cached.targets.get(id);
     const frame = live?.watch(id, target, caller);
-    const livePage = frame && (await checkLive(target, frame));
+    const livePage = frame && (await checkLive(target, frame, owner.generation));
+    checkOwner(id, owner);
     if (livePage) {
       const data = history(
         id,
         await nativeHistory(native, target, id, limit, images, livePage, previews, questions),
         limit,
       );
-      check(signal);
-      return deliver(data, target, caller, ifVersion);
+      const response = await deliverCurrent(owner, signal, data, target, caller, ifVersion);
+      if (frame.liveRevision) {
+        live.confirm?.(id, caller, frame);
+        response.liveRevision = frame.liveRevision;
+      }
+      return response;
     }
-    const key = [id, limit, target?.runtimeId, target?.sessionId].join("/");
+    const key = [owner.generation, limit].join("/");
     if (!reads.has(key)) {
-      const fallback = () => call(["read", "orca_session_id:" + id, "--limit", String(limit)]);
+      const fallback = () => {
+        checkOwner(id, owner);
+        return call(["read", "orca_session_id:" + id, "--limit", String(limit)]);
+      };
       const result = (
         target && native
           ? nativeHistory(native, target, id, limit, images, undefined, previews, questions).catch(
@@ -505,8 +539,7 @@ export function createGrid(run, native, live, cli, gridWorkspace, storage, openW
       reads.set(key, result);
     }
     const data = await reads.get(key);
-    check(signal);
-    return deliver(data, target, caller, ifVersion);
+    return deliverCurrent(owner, signal, data, target, caller, ifVersion);
   }
 
   async function send(input, signal) {
@@ -564,7 +597,7 @@ export function createGrid(run, native, live, cli, gridWorkspace, storage, openW
         };
       })
       .finally(() => {
-        cached = undefined;
+        if (cached) cached.at = -Infinity;
         pending.delete(id);
         sent.finished = true;
       });
@@ -588,7 +621,7 @@ export function createGrid(run, native, live, cli, gridWorkspace, storage, openW
         throw failure("conflict");
       if (verdict.status === "done") {
         receipts.delete(requestId);
-        cached = undefined;
+        if (cached) cached.at = -Infinity;
         return { id, done: true, outcome: verdict.outcome };
       }
       if (verdict.status !== "timed_out") throw failure("unavailable");

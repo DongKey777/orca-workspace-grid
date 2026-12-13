@@ -614,3 +614,91 @@ test("hiding a chat during an in-flight retry closes its late transport and disc
     l.dispose();
   }
 });
+
+test("only the confirmed visible panel receives coalesced assistant text, never a broadcast", async () => {
+  const { live, orca } = fixture({ remembered: true, secret: synthetic });
+  const writes = [];
+  orca.panels = { post: (...args) => writes.push(args) };
+  let receive;
+  const l = live({
+    connect: async () => ({
+      ...connection(),
+      subscribe(_, push) {
+        receive = push;
+        return () => {};
+      },
+    }),
+  });
+  const item = (text) => ({
+    itemId: "reply",
+    revision: 1,
+    sequence: 1,
+    body: { kind: "message", role: "assistant", blocks: [{ type: "text", text }] },
+  });
+  const update = (text, extra = {}) =>
+    receive({
+      sessionId: target.sessionId,
+      type: "batch",
+      working: true,
+      fence: 1,
+      batch: {
+        cursor: { epoch: "epoch-a", sequence: 1 },
+        items: [item(text)],
+        submissions: [],
+        removedItemIds: [],
+      },
+      ...extra,
+    });
+  const flush = async () => {
+    for (let i = 0; i < 60 && !writes.length; i++) await new Promise((r) => setTimeout(r, 10));
+    assert.equal(writes.length, 1);
+    return writes.shift();
+  };
+  const idsOnly = async () => assert.deepEqual(await flush(), ["grid.changed", { ids: [slot] }]);
+  try {
+    show(l);
+    await status(l);
+    watch(l);
+    const base = frame("typing");
+    base.page.items = [item("한글 ")];
+    base.working = true;
+    receive(base);
+    await idsOnly();
+    update("한글 수");
+    await idsOnly();
+    const page = watch(l);
+    l.confirm(slot, "panel", page);
+    update("한글 수원 ");
+    update("한글 수원 확인");
+    const [name, payload, options] = await flush();
+    assert.equal(name, "grid.changed");
+    assert.deepEqual(options, { panel: "panel" });
+    assert.deepEqual(payload, {
+      ids: [slot],
+      appends: [
+        {
+          id: slot,
+          role: "assistant",
+          itemId: "reply",
+          from: page.liveRevision,
+          to: watch(l).liveRevision,
+          offset: 4,
+          text: "원 확인",
+        },
+      ],
+    });
+    update("한글 수원 확인 완료", { fence: 2 });
+    await idsOnly();
+    l.confirm(slot, "panel", watch(l));
+    l.show({ ids: [slot] }, "other");
+    update("한글 수원 확인 완료.", { fence: 2 });
+    await idsOnly();
+    l.show({ ids: [] }, "other");
+    l.confirm(slot, "panel", watch(l));
+    update("한글 수원 확인 완료..", { fence: 2 });
+    show(l, false);
+    await idsOnly();
+  } finally {
+    l.dispose();
+  }
+});

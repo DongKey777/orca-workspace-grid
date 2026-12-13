@@ -278,8 +278,9 @@ export async function stopTurn(call, target, key, signal) {
 // write context separately, leaving the uncheckpointed transcript intact.
 export function liveContext(call) {
   const cache = new Map();
-  return async (target, live) => {
+  return async (target, live, generation) => {
     const key = hash([
+      generation,
       target.runtimeId,
       target.sessionId,
       live.epoch,

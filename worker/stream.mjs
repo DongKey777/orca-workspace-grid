@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+import { replyAppend, joinAppend } from "./live-append.mjs";
 import { connectLocal } from "./stream-client.mjs";
 import { createAgentSessionTextAppendReader } from "./stream-text.mjs";
 import { localEndpoint } from "./local.mjs";
@@ -152,7 +154,7 @@ export function createLive(
 ) {
   const visible = new Map(),
     subscriptions = new Map(),
-    dirty = new Set();
+    dirty = new Map();
   const maySave = orca.grantedCapabilities?.includes("secrets:own") === true;
   let client,
     runtime,
@@ -172,15 +174,44 @@ export function createLive(
   const hostRetry = createRetry(clock, setTimer, clearTimer, () => {
     if (!disposed && !offline && runtime && isShown()) void ensure(runtime);
   });
-  function wake(id) {
+  function confirm(id, panel, frame) {
+    const lease = visible.get(panel);
+    if (
+      lease?.ids.has(id) &&
+      lease.until > clock() &&
+      frame?.liveRevision &&
+      subscriptions.get(id)?.page === frame
+    )
+      lease.confirmed.set(id, frame.liveRevision);
+  }
+  function wake(id, append) {
     if (disposed) return;
-    dirty.add(id);
+    dirty.set(id, dirty.has(id) ? joinAppend(dirty.get(id), append) : append);
     if (timer) return;
     timer = setTimeout(() => {
       timer = undefined;
-      const ids = [...dirty];
+      const ids = [...dirty.keys()];
+      // Never broadcast text. A single visible editor can receive small appends
+      // based on a confirmed read. Multiple viewers share an ID-only notification.
+      const [panel, lease] = visible.size === 1 ? visible.entries().next().value : [];
+      const appends = [];
+      if (!offline && lease && lease.until > clock()) {
+        for (const [id, patch] of dirty) {
+          if (
+            patch &&
+            lease.ids.has(id) &&
+            lease.confirmed.get(id) === patch.from &&
+            subscriptions.get(id)?.page?.liveRevision === patch.to
+          )
+            appends.push({ id, ...patch });
+        }
+      }
       dirty.clear();
-      if (!disposed && ids.length) orca.panels?.post("grid.changed", { ids });
+      if (disposed || !ids.length) return;
+      if (appends.length && Buffer.byteLength(JSON.stringify({ ids, appends })) < 240 * 1024) {
+        orca.panels?.post("grid.changed", { ids, appends }, { panel });
+        for (const { id, to } of appends) lease.confirmed.set(id, to);
+      } else orca.panels?.post("grid.changed", { ids });
     }, 90);
     timer.unref?.();
   }
@@ -223,8 +254,11 @@ export function createLive(
     // Expire old leases before renewing, including after the Mac wakes.
     prune();
     const wasShown = isShown();
-    if (ids.length) visible.set(panel, { ids: new Set(ids), until: clock() + 30000 });
-    else visible.delete(panel);
+    if (ids.length) {
+      const confirmed = visible.get(panel)?.confirmed ?? new Map();
+      for (const id of confirmed.keys()) if (!ids.includes(id)) confirmed.delete(id);
+      visible.set(panel, { ids: new Set(ids), until: clock() + 30000, confirmed });
+    } else visible.delete(panel);
     prune();
     if (!wasShown && ids.length && !offline) hostRetry.resume();
     return {};
@@ -389,10 +423,12 @@ export function createLive(
             const next =
               event && event.sessionId === target.sessionId && mergeEvent(sub.page, event);
             if (!next) return lost();
+            next.liveRevision = randomUUID();
+            const append = replyAppend(sub.page, next, event);
             sub.page = next;
             hostRetry.delivered();
             sub.retry.delivered();
-            wake(id);
+            wake(id, append);
           } catch {
             lost();
           }
@@ -520,6 +556,7 @@ export function createLive(
     show,
     welcome: welcome.request,
     watch,
+    confirm,
     reconcile,
     offline: hostUnavailable,
     configure,
