@@ -1,0 +1,485 @@
+"use strict";
+
+const assert = require("node:assert/strict");
+const { existsSync } = require("node:fs");
+const { join } = require("node:path");
+const { chromium } = require("playwright");
+const { build } = require("esbuild");
+
+function mockOrca({ saved, remembered }) {
+  const sessions = ["First", "Second", "Third"].map((title, i) => ({
+    id: "example-chat-" + i,
+    title,
+    agent: "codex",
+    workspace: "main",
+    project: i < 2 ? "Demo" : "Library",
+    state: "done",
+    updatedAt: Date.now() - i * 1000,
+  }));
+  const storage = { ...saved };
+  const test = (window.testGrid = {
+    storage,
+    reads: [],
+    actions: [],
+    sends: [],
+    files: [],
+    previews: [],
+  });
+  const disposable = () => ({ dispose() {} });
+  const doc = { value: "", readOnly: false, onReplace: disposable, dispose() {} };
+  window.orca = {
+    document: { session: async () => doc },
+    host: { has: () => false },
+    storage: {
+      get: async (key) => storage[key] ?? null,
+      set: async (key, value) => {
+        storage[key] = value;
+      },
+      onDidChange: disposable,
+    },
+    plugin: {
+      on: disposable,
+      async request(method, a) {
+        switch (method) {
+          case "grid.visible":
+            return {};
+          case "grid.list":
+            return { sessions };
+          case "grid.welcome":
+            if (a.action === "shown") storage.seen = true;
+            return { show: a.action === "claim" && !storage.seen && !remembered };
+          case "grid.stream":
+            test.actions.push(a.action);
+            if (a.action === "disconnect") remembered = false;
+            return {
+              connected: false,
+              configured: remembered,
+              saved: remembered,
+              issue: remembered ? "restore_failed" : undefined,
+              canSave: true,
+              auto: !remembered,
+            };
+          case "grid.read":
+            test.reads.push(a.id);
+            return {
+              id: a.id,
+              version: "1",
+              state: "done",
+              scope: a.id,
+              queue: { key: "a".repeat(64), cards: [] },
+              entries: [
+                {
+                  kind: "message",
+                  role: "user",
+                  text: "문서 확인",
+                  files: [{ name: "sample.txt", key: "fixture" }],
+                },
+                {
+                  kind: "tool",
+                  name: "Diff",
+                  state: "completed",
+                  changed: [
+                    { path: "docs/new.md", deleted: false },
+                    { path: "old.ts", deleted: true },
+                  ],
+                  turn: "change",
+                  settled: { seconds: 2, outcome: "done" },
+                },
+                {
+                  kind: "message",
+                  role: "assistant",
+                  turn: "change",
+                  text: "**[README 초안](file:///project/README.md)** · [한글 경로](./문서%20(예시).md#L3C2)\n\n\x60src/index.ts:5\x60, docs/guide.md. [제외](javascript:bad)\n\n\x60\x60\x60txt\nexample.md\n\x60\x60\x60",
+                },
+              ],
+              truncated: false,
+            };
+          case "grid.openFile":
+          case "grid.attachmentAction":
+            if (a.destination === "info")
+              return {
+                path: "/project/" + (a.key ? "sample.txt" : "README.md"),
+                system: true,
+                html: false,
+              };
+            test.files.push(a);
+            if (a.destination === "side") {
+              if (test.slow === a.href)
+                await new Promise((resolve) => {
+                  test.resumeFile = resolve;
+                });
+              const relative = a.href.split("#")[0].replace(/^file:\/\/\/project\//, "");
+              return {
+                path: "/project/" + relative,
+                relative,
+                kind: "text",
+                text: "# Demo\n\nGrid preview\n\n[코드](src/example.ts:3)",
+                ...(a.href.includes("#L3C2") ? { line: 3, column: 2 } : {}),
+              };
+            }
+            return { opened: true };
+          case "grid.preview":
+            test.previews.push(a.key);
+            return { text: "<img src=x onerror=alert(1)>" };
+          case "grid.options":
+            return undefined;
+          case "grid.sendFiles":
+          case "grid.send":
+            test.sends.push({ method, id: a.id, text: a.text });
+            await new Promise((resolve) => {
+              test.finish = resolve;
+            });
+            return { id: a.id, accepted: true, delivery: "admitted_submitted" };
+          default:
+            throw Error("Unexpected mock call " + method);
+        }
+      },
+    },
+  };
+}
+
+async function editableFiles(page) {
+  // Use the actual Monaco and Tiptap bundles. Only the file bridge is simulated.
+  await page.evaluate(() => {
+    const state = window.testGrid;
+    state.disk = {
+      "file:///project/README.md": {
+        relative: "README.md",
+        text: "# Demo\n\nOriginal\n",
+        revision: "a",
+      },
+      "src/index.ts:5": { relative: "src/index.ts", text: "const n = 1;\n", revision: "b" },
+    };
+    state.savedFiles = [];
+    const request = orca.plugin.request;
+    orca.plugin.request = async (method, a) => {
+      const file = state.disk[a.href];
+      if (method === "grid.openFile" && a.destination === "side" && file)
+        return { kind: "text", path: "/project/" + file.relative, ...file };
+      if (method !== "grid.saveFile") return request(method, a);
+      if (!file || a.id !== "example-chat-2" || a.scope !== a.id || a.offset !== 0)
+        throw Error("Wrong save target");
+      const bytes = Uint8Array.from(atob(a.content), (c) => c.charCodeAt(0));
+      if (a.size !== bytes.length) throw Error("Partial fixture save");
+      const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      if (state.holdSave) {
+        state.holdSave = false;
+        await new Promise((resolve) => {
+          state.resumeSave = resolve;
+        });
+      }
+      if (file.revision !== a.revision)
+        throw Object.assign(Error("conflict"), { code: "conflict" });
+      file.text = text;
+      file.revision += "1";
+      state.savedFiles.push({ href: a.href, text });
+      return { received: bytes.length, revision: file.revision };
+    };
+  });
+  const pane = page.locator(".file-pane");
+  const readme = "file:///project/README.md",
+    code = "src/index.ts:5";
+  const open = (href) =>
+    page.locator('[data-slot="1"] [data-file-href="' + href + '"]').click({ modifiers: ["Meta"] });
+  const disk = (href) => page.evaluate((key) => testGrid.disk[key].text, href);
+  const dirty = pane.locator(".file-tab.active.dirty");
+  const saved = pane.locator(".file-tab.active:not(.dirty):not(.saving)");
+  const rich = pane.locator(".ProseMirror[contenteditable=true]");
+  const source = pane.locator(".file-code-editor .monaco-editor");
+  const undo = process.platform === "darwin" ? "Meta+z" : "Control+z";
+  const original = await disk(readme);
+  await open(readme);
+  await rich.waitFor();
+  await page.keyboard.insertText("검토 ");
+  await dirty.waitFor();
+  await page.keyboard.press(undo);
+  await saved.waitFor();
+  assert.equal(await rich.locator("h1").textContent(), "Demo");
+  await page.keyboard.insertText("검토 ");
+  await dirty.waitFor();
+  await open(code);
+  await source.waitFor();
+  await open(readme);
+  await rich.waitFor();
+  assert.equal(await rich.locator("h1").textContent(), "검토 Demo");
+  assert.equal(await disk(readme), original);
+  assert.equal(await pane.locator(".file-tab").count(), 2);
+  await page.keyboard.press("Meta+s");
+  await saved.waitFor();
+  assert.equal(await disk(readme), original.replace("Demo", "검토 Demo"));
+  console.log("PASS editable Markdown, undo, draft recovery across tabs and Cmd+S");
+
+  await open(code);
+  await source.waitFor();
+  await page.keyboard.insertText("/*하나*/");
+  await dirty.waitFor();
+  await page.keyboard.press(undo);
+  await saved.waitFor();
+  await page.keyboard.insertText("/*하나*/");
+  await dirty.waitFor();
+  await page.evaluate(() => {
+    testGrid.holdSave = true;
+  });
+  await page.keyboard.press("Control+s");
+  await page.waitForFunction(() => !!testGrid.resumeSave);
+  await page.keyboard.insertText("/*둘*/");
+  await page.evaluate(() => testGrid.resumeSave());
+  await pane.locator(".file-save:enabled").waitFor();
+  assert.equal(await disk(code), "/*하나*/const n = 1;\n");
+  await pane.locator(".file-save").click();
+  await saved.waitFor();
+  assert.equal(await disk(code), "/*하나*//*둘*/const n = 1;\n");
+  console.log("PASS Monaco undo, Ctrl+S and edits made during a pending save");
+
+  await open(code);
+  await page.keyboard.insertText("/*셋*/");
+  await dirty.waitFor();
+  await page.evaluate((key) => {
+    testGrid.disk[key].text = "const external = 2;\n";
+    testGrid.disk[key].revision += "external";
+  }, code);
+  await pane.locator(".file-save").click();
+  await pane.getByRole("button", { name: "비교", exact: true }).click();
+  await pane.locator(".monaco-diff-editor").waitFor();
+  assert.equal(await disk(code), "const external = 2;\n");
+  const close = pane.getByRole("button", { name: "파일 창 닫기" });
+  await close.click();
+  await page.locator('.file-confirm [data-action="cancel"]').click();
+  await dirty.waitFor();
+  await close.click();
+  await page.locator('.file-confirm [data-action="discard"]').click();
+  await pane.waitFor({ state: "hidden" });
+  assert.equal(await disk(code), "const external = 2;\n");
+  assert.equal(await page.evaluate(() => testGrid.savedFiles.length), 3);
+  assert.deepEqual(await page.evaluate(() => testGrid.sends), []);
+  console.log("PASS conflict comparison and cancel/discard preserve the external version");
+}
+
+async function run() {
+  const bundle = await build({
+    entryPoints: [join(__dirname, "../editor/main.ts")],
+    platform: "browser",
+    format: "esm",
+    bundle: true,
+    write: false,
+  });
+  const executablePath = [
+    process.env.CHROME_PATH,
+    chromium.executablePath(),
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+  ].find((f) => f && existsSync(f));
+  const browser = await chromium.launch({
+    executablePath,
+    headless: true,
+    args: ["--disable-background-networking", "--disable-extensions", "--no-first-run"],
+  });
+  try {
+    const context = await browser.newContext({ offline: true, serviceWorkers: "block" });
+    await context.route("**/*", (route) => route.abort());
+    const page = await context.newPage();
+    page.setDefaultTimeout(5000);
+    const errors = [];
+    page.on("pageerror", (err) => errors.push(err.message));
+    const at = (selector) => page.locator(selector);
+    const start = at(".stream-welcome[open]");
+    const input = at('[data-slot="0"] .compose textarea');
+    const mount = async (saved = {}, remembered = false) => {
+      await page.goto("data:text/html,<!doctype html><html lang=ko><body></body></html>");
+      await page.evaluate(mockOrca, { saved, remembered });
+      await page.evaluate(async (source) => {
+        const url = URL.createObjectURL(new Blob([source], { type: "text/javascript" }));
+        try {
+          await import(url);
+        } finally {
+          URL.revokeObjectURL(url);
+        }
+      }, bundle.outputFiles[0].text);
+    };
+    const opened = () => page.evaluate(() => [...new Set(testGrid.reads)]);
+    const actions = () => page.evaluate(() => testGrid.actions);
+
+    await mount();
+    await start.waitFor();
+    assert.deepEqual(await opened(), []);
+    assert.deepEqual(await actions(), []);
+    assert.equal(await at(".stream-remember input").isChecked(), false);
+    await at(".stream-later").click();
+    await start.waitFor({ state: "hidden" });
+    assert.deepEqual(await actions(), []);
+    await mount(await page.evaluate(() => testGrid.storage));
+    assert.equal(await start.isVisible(), false);
+    assert.deepEqual(await opened(), []);
+    console.log("PASS optional live setup, no automatic pairing or chat reads, skip remembered");
+
+    await mount();
+    await page.keyboard.press("Escape");
+    await at('[data-slot="0"] .pick').click();
+    await at(".picker .result").filter({ hasText: "Second" }).click();
+    await input.waitFor();
+    assert.deepEqual(await opened(), ["example-chat-1"]);
+    await mount();
+    await at(".stream-later").click();
+    await at(".recent:visible").first().click();
+    await at(".compose textarea:visible:enabled").nth(2).waitFor();
+    assert.deepEqual((await opened()).sort(), [
+      "example-chat-0",
+      "example-chat-1",
+      "example-chat-2",
+    ]);
+    const saved = await page.evaluate(() => testGrid.storage["grid.layout.v2.default"]);
+    assert.deepEqual(JSON.parse(saved).slots, [
+      "example-chat-0",
+      "example-chat-2",
+      "example-chat-1",
+    ]);
+    console.log("PASS manual selection and recent chats across projects");
+
+    const second = at('[data-slot="1"]');
+    const refs = second.locator(".md-file");
+    assert.equal(await refs.count(), 4);
+    assert.equal(await second.locator("button.file-row").count(), 1);
+    assert.equal(await second.locator(".md-block .md-file").count(), 0);
+    await refs.first().evaluate((button) => button.click());
+    assert.deepEqual(await page.evaluate(() => [testGrid.files, testGrid.previews]), [[], []]);
+    await refs.first().click();
+    const pop = at("[data-link-action-popover]");
+    await pop.waitFor();
+    assert.equal(
+      await pop.locator("[data-terminal-link-destination]").textContent(),
+      "/project/README.md",
+    );
+    assert.deepEqual(await page.evaluate(() => testGrid.files), []);
+    assert.deepEqual(
+      await pop.locator(".file-action").evaluateAll((nodes) => nodes.map((n) => n.ariaLabel)),
+      ["파일 열기", "기본 앱으로 열기", "Finder에서 보기"],
+    );
+    await page.keyboard.press("Escape");
+    await pop.waitFor({ state: "hidden" });
+    await input.fill("보관할 초안");
+    const stage = at(".stage");
+    const originalWidth = (await stage.boundingBox()).width;
+    const pane = at(".file-pane");
+    await refs.first().click({ modifiers: ["Meta"] });
+    await pane.locator(".side-markdown h1").waitFor();
+    assert.equal(await pane.locator("h1").textContent(), "Demo");
+    const left = await stage.boundingBox(),
+      right = await pane.boundingBox();
+    assert.ok(left.width > 0 && left.width < originalWidth && left.x + left.width <= right.x + 1);
+    assert.equal(await at(".grid .pane:visible").count(), 3);
+    assert.equal(await input.inputValue(), "보관할 초안");
+    const grip = pane.locator(".file-divider");
+    await grip.press("ArrowLeft");
+    assert.ok((await pane.boundingBox()).width > right.width);
+    await grip.dblclick();
+    await pane.getByRole("button", { name: "소스 보기" }).click();
+    assert.ok((await pane.locator(".side-source code").textContent()).startsWith("# Demo"));
+    await pane.getByRole("button", { name: "미리보기" }).click();
+    await refs.nth(1).press("Enter");
+    await pop.waitFor();
+    await page.keyboard.press("Enter");
+    await pane.locator('.side-selected[data-line="3"][data-column="2"]').waitFor();
+    await second.locator("button.file-row").click();
+    await pane.locator(".file-tab.active").filter({ hasText: "new.md" }).waitFor();
+    assert.deepEqual(
+      await page.evaluate(() => testGrid.files),
+      ["file:///project/README.md", "./문서%20(예시).md#L3C2", "docs/new.md"].map((href) => ({
+        id: "example-chat-2",
+        scope: "example-chat-2",
+        destination: "side",
+        href,
+      })),
+    );
+    await refs.first().click({ modifiers: ["Shift", "Meta"] });
+    await refs.first().click();
+    await pop.locator('[data-destination="finder"]').click();
+    assert.deepEqual(
+      await page.evaluate(() => testGrid.files.slice(-2).map((x) => x.destination)),
+      ["system", "finder"],
+    );
+    await second.locator("button.attachment-card").click();
+    await pop.locator('[data-destination="editor"]').click();
+    assert.equal(
+      await pane.locator(".side-source code").textContent(),
+      "<img src=x onerror=alert(1)>",
+    );
+    assert.equal(await pane.locator("img").count(), 0);
+    await page.keyboard.press("Escape");
+    await pane.locator(".file-tab.active").filter({ hasText: "new.md" }).waitFor();
+    await pane.locator(".file-select").first().click();
+    await pane.locator(".side-markdown .md-file").click();
+    assert.equal((await page.evaluate(() => testGrid.files.at(-1))).href, "src/example.ts:3");
+    await page.evaluate(() => {
+      testGrid.slow = "file:///project/README.md";
+    });
+    await refs.first().click({ modifiers: ["Meta"] });
+    await page.waitForFunction(() => !!testGrid.resumeFile);
+    await input.focus();
+    await page.evaluate(() => {
+      testGrid.resumeFile();
+      testGrid.resumeFile = undefined;
+    });
+    await pane.locator(".file-tab.active").filter({ hasText: "README.md" }).waitFor();
+    assert.ok(await input.evaluate((node) => node === document.activeElement));
+    await refs.first().click({ modifiers: ["Meta"] });
+    await page.waitForFunction(() => !!testGrid.resumeFile);
+    await pane.getByRole("button", { name: "파일 창 닫기" }).click();
+    await page.evaluate(() => testGrid.resumeFile());
+    await pane.waitFor({ state: "hidden" });
+    assert.equal((await stage.boundingBox()).width, originalWidth);
+    assert.equal(await input.inputValue(), "보관할 초안");
+    assert.deepEqual(await page.evaluate(() => testGrid.sends), []);
+    assert.equal(
+      await page.evaluate(() => testGrid.files.some((x) => x.destination === "editor")),
+      false,
+    );
+    assert.equal(await page.evaluate(() => testGrid.storage["grid.layout.v2.default"]), saved);
+    console.log(
+      "PASS docked file tabs, line jump, splitter resize, source toggle, close during load, chat drafts and layout",
+    );
+    assert.deepEqual(await page.evaluate(() => testGrid.previews), ["fixture"]);
+    console.log(
+      "PASS trusted file activation, keyboard, scoped pane, folded changes and inert text preview",
+    );
+
+    await input.fill("한글 초안");
+    await input.dispatchEvent("compositionstart");
+    await input.press("Enter");
+    assert.deepEqual(await page.evaluate(() => testGrid.sends), []);
+    await input.dispatchEvent("compositionend");
+    await input.fill("한글 초안");
+    await page.keyboard.press("Enter");
+    await page.waitForFunction(() => testGrid.finish !== undefined);
+    await page.keyboard.press("Enter");
+    assert.deepEqual(await page.evaluate(() => testGrid.sends), [
+      { method: "grid.sendFiles", id: "example-chat-0", text: "한글 초안" },
+    ]);
+    await page.evaluate(() => testGrid.finish());
+    await page.waitForFunction(
+      () => !document.querySelector('[data-slot="0"] .compose textarea').value,
+    );
+    console.log("PASS composition and single scoped send");
+
+    await mount({ "grid.layout.v2.default": saved });
+    assert.equal(await start.isVisible(), false);
+    await input.waitFor();
+    await editableFiles(page);
+    await mount({}, true);
+    assert.equal(await start.isVisible(), false);
+    await at(".layout-trigger").first().click();
+    await at(".stream-connection").click();
+    await at(".stream-remove").waitFor();
+    assert.equal(await at(".stream-auto").isVisible(), false);
+    await at(".stream-remove").click();
+    await at(".stream-auto").waitFor();
+    assert.deepEqual(await actions(), ["status", "disconnect"]);
+    assert.deepEqual(errors, []);
+    console.log("PASS saved layout, remembered connection and recovery without re-pairing");
+  } finally {
+    await browser.close();
+  }
+}
+
+run().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
