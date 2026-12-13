@@ -1,13 +1,35 @@
 import { glyph, replyIcon, fileIcon } from "./glyph";
 import { copyText } from "./clipboard";
-import { element, fileButton, markdown } from "./markdown";
+import { element, fileButton, markdown, setMarkdownContext } from "./markdown";
 import { fileHref } from "./file-links";
 import { attachmentCard } from "./attachment-preview";
 import { imageStrip, type ImageRef } from "./images";
 import { parseReply, replyChip } from "./reply";
 import { responseLayout, messageTime, type Controls } from "./responses";
 
+import {
+  agentGroups,
+  agentPanel,
+  changedFile,
+  changeSignature,
+  revealDetail,
+  toolDetail,
+  transcriptDetailCss,
+  type HistoryContext,
+  type AgentInfo,
+  type ChangeSet,
+} from "./transcript-details";
+
 export type Entry = {
+  agentKey?: string;
+  agentLabel?: string;
+  agentState?: string;
+  roster?: AgentInfo[];
+  embeddedCalls?: Entry[];
+  steering?: boolean;
+  recallable?: boolean;
+  revision?: number;
+  hostTruncated?: boolean;
   kind: string;
   itemId?: string;
   sequence?: number;
@@ -186,23 +208,29 @@ function fileRow(path: string, deleted = false) {
   return row;
 }
 
-function changedRows(files: Map<string, boolean>) {
+function changedRows(files: ChangeSet, context: HistoryContext | undefined, opened: Set<string>) {
+  const render = ([path, { deleted, edits }]: [string, { deleted: boolean; edits: Entry[] }]) =>
+    changedFile(path, edits, fileRow(path, deleted), context, opened.has(path));
   const group = element("div", "changed-files");
   group.append(element("div", "changed-title", "변경된 파일 " + files.size + "개"));
   const paths = Array.from(files);
-  for (const [path, deleted] of paths.slice(0, 20)) group.append(fileRow(path, deleted));
+  group.append(...paths.slice(0, 20).map(render));
   if (paths.length > 20) {
     const more = element("button", "file-more", paths.length - 20 + "개 더 보기");
     more.type = "button";
-    more.onclick = () =>
-      more.replaceWith(...paths.slice(20).map(([path, deleted]) => fileRow(path, deleted)));
+    more.onclick = () => more.replaceWith(...paths.slice(20).map(render));
     group.append(more);
   }
   return group;
 }
 
 type Disclosure = { scroll?: number[] };
-function renderRun(items: Entry[], live: boolean, expanded: Map<string, Disclosure>) {
+function renderRun(
+  items: Entry[],
+  live: boolean,
+  expanded: Map<string, Disclosure>,
+  context?: HistoryContext,
+) {
   const group = element("details", "tool-group");
   const summary = element("summary");
   const list = element("div", "tool-log");
@@ -231,7 +259,8 @@ function renderRun(items: Entry[], live: boolean, expanded: Map<string, Disclosu
     const id = items[index].itemId;
     const previous = id ? expanded.get(id) : undefined;
     if (previous) group.open = true;
-    const head = element(detail || output ? "summary" : "div", "tool-line");
+    const disclosure = detail || output || items[index].shortened;
+    const head = element(disclosure ? "summary" : "div", "tool-line");
     head.title = preview + " · " + state;
     head.setAttribute("aria-label", head.title);
     if (state === "실패") head.classList.add("tool-failed");
@@ -244,16 +273,15 @@ function renderRun(items: Entry[], live: boolean, expanded: Map<string, Disclosu
     if (detail) head.append(element("span", "clip tool-target", detail));
     if (state === "실패" || state === "중단" || (live && state === "실행 중"))
       head.append(element("span", "tool-state", state));
-    if (detail || output) {
+    if (disclosure) {
       head.append(glyph("m9 6 6 6-6 6"));
       const line = element("details", "tool-entry");
+      if (id) line.dataset.toolId = line.dataset.itemId = id;
       line.append(head);
       const showDetails = () => {
         const path = items[index].file;
         if (path) line.append(fileRow(path));
-        if (detail) line.append(element("pre", "tool-detail", detail));
-        if (output) line.append(element("pre", "tool-detail", output));
-        if (items[index].shortened) line.append(element("small", "", "일부 내용 생략됨"));
+        line.append(...toolDetail(items[index], context));
       };
       const scroll = previous?.scroll;
       if (scroll) {
@@ -267,7 +295,10 @@ function renderRun(items: Entry[], live: boolean, expanded: Map<string, Disclosu
           });
       } else line.addEventListener("toggle", showDetails, { once: true });
       list.append(line);
-    } else list.append(head);
+    } else {
+      if (id) head.dataset.toolId = head.dataset.itemId = id;
+      list.append(head);
+    }
   }
   group.append(summary, list);
   return group;
@@ -372,7 +403,43 @@ function messageActions(
   if (actions.childElementCount) row.append(actions);
 }
 
-function renderMessage(entry: Entry, mode: Controls, onReply?: ReplyTo) {
+function renderMessage(entry: Entry, mode: Controls, onReply?: ReplyTo, context?: HistoryContext) {
+  const row = messageContent(entry, mode, onReply);
+  if (entry.itemId) row.dataset.itemId = row.dataset.messageId = entry.itemId;
+  if (entry.embeddedCalls?.length) {
+    const tools = renderRun(
+      entry.embeddedCalls,
+      entry.embeddedCalls.some((t) => t.state === "running"),
+      new Map(),
+      context,
+    );
+    tools.classList.add("embedded");
+    row.insertBefore(tools, row.querySelector(".message-actions"));
+  }
+  if (entry.steering)
+    row.querySelector(".prompt-bubble")?.append(element("div", "steer-note", "전달 중…"));
+  if (entry.shortened) {
+    const button = revealDetail(context, entry, "전체 메시지 표시", (full) => {
+      if (full.text === undefined) return;
+      const expanded = { ...entry, text: full.text, shortened: full.partial };
+      const fresh = messageContent(expanded, "none");
+      const before = row.querySelector(".tool-group:not(.embedded)");
+      const images = row.querySelector(".tool-images");
+      row.replaceChildren(...Array.from(fresh.childNodes), button);
+      if (full.detail || full.output)
+        row.append(...toolDetail({ kind: "tool", detail: full.detail, output: full.output }));
+      if (before) row.append(before);
+      if (images) row.append(images);
+      const body = row.querySelector<HTMLElement>(".prose");
+      if (body && mode !== "none") messageActions(row, body, expanded, mode, onReply);
+    });
+    const area = row.querySelector(".prompt-bubble") ?? row;
+    area.insertBefore(button, area.querySelector(":scope > .tool-group,:scope > .message-actions"));
+  }
+  return row;
+}
+
+function messageContent(entry: Entry, mode: Controls, onReply?: ReplyTo) {
   const text = entry.text ?? "";
   const row = element("article");
   const user = entry.kind === "message" && entry.role === "user";
@@ -446,12 +513,12 @@ function renderMessage(entry: Entry, mode: Controls, onReply?: ReplyTo) {
     row.className = "notice prose";
     markdown(row, text || entry.name || "시스템 알림");
   }
-  if (entry.shortened) row.append(element("small", "", "일부 내용 생략됨"));
   return row;
 }
 
 type Item = { node: HTMLElement; signature: string; source: Entry[] };
 const mounted = new WeakMap<HTMLElement, Item[]>();
+const sessions = new WeakMap<HTMLElement, string | undefined>();
 
 export function turnDuration(seconds: number) {
   const value = Number.isFinite(seconds) ? Math.max(0, Math.floor(seconds)) : 0;
@@ -485,6 +552,7 @@ export function renderTranscript(
   options: {
     state: string;
     activeTurn?: string;
+    context?: HistoryContext;
     onReply?: ReplyTo;
     truncated: boolean;
     older?: () => void;
@@ -494,14 +562,34 @@ export function renderTranscript(
     activity?: string;
   },
 ): void {
-  const previous = mounted.get(container) ?? [];
+  const { context } = options;
+  setMarkdownContext(container, context);
+  const same = sessions.get(container) === context?.scope;
+  sessions.set(container, context?.scope);
+  const previous = same ? (mounted.get(container) ?? []) : [];
+  const openedAgents = new Set(
+    same
+      ? [...container.querySelectorAll<HTMLElement>(".agent-log[open]")].map((x) => x.dataset.agent)
+      : [],
+  );
+  const openedPatches = new Set(
+    same
+      ? [
+          ...container.querySelectorAll<HTMLElement>(
+            '.file-patch:has(.patch-toggle[aria-expanded="true"])',
+          ),
+        ].map((x) => x.dataset.path!)
+      : [],
+  );
   const cache = new Map<string, HTMLElement[]>();
   const expanded = new Map<string, Disclosure>();
   for (const { signature, node, source } of previous) {
     if (node.parentElement !== container) continue;
     if (node.matches("details[open], .reply:has(> .tool-group[open])")) {
       // The first entry can slide out of the history window while the group is open.
-      const lines = node.querySelectorAll<HTMLDetailsElement>(".tool-log > *");
+      const lines = node.querySelectorAll<HTMLDetailsElement>(
+        ".tool-group:not(.embedded) > .tool-log > *",
+      );
       source.forEach(({ itemId }, n) => {
         if (!itemId) return;
         const child = lines[n];
@@ -538,7 +626,17 @@ export function renderTranscript(
   const working = options.state === "working";
   const { turns, controls, folds } = responseLayout(entries, options.state, options.activeTurn);
   // Keep the latest version of each edited file accessible outside folded tool logs.
-  const changes = new Map<number | string, { end: number; files: Map<string, boolean> }>();
+  const agents = agentGroups(entries);
+  const changes = new Map<number | string, { end: number; files: ChangeSet }>();
+  let unreadFrom = options.unreadFrom;
+  if (unreadFrom !== undefined) {
+    const first = entries[unreadFrom];
+    const turn = first?.turn;
+    if (turn && folds.get(turn)?.has(unreadFrom)) {
+      const start = entries.findIndex((e) => e.turn === turn && e.settled);
+      if (start >= 0) unreadFrom = start;
+    }
+  }
   entries.forEach((entry, i) => {
     const key = turns[i] ?? "item-" + i;
     let group = changes.get(key);
@@ -548,7 +646,12 @@ export function renderTranscript(
     }
     if (!group) return;
     group.end = i;
-    for (const file of entry.changed ?? []) group.files.set(file.path, file.deleted);
+    for (const file of entry.changed ?? []) {
+      const row = group.files.get(file.path) ?? { deleted: false, edits: [] };
+      row.deleted = file.deleted;
+      row.edits.push(entry);
+      group.files.set(file.path, row);
+    }
   });
   const modeKey = (i: number) =>
     controls[i] === "none" ? "none" : "actions" + Boolean(options.onReply);
@@ -570,7 +673,7 @@ export function renderTranscript(
   };
   if (afterPrompt === 0) addElapsed();
   for (let i = 0; i < entries.length;) {
-    if (i === options.unreadFrom)
+    if (i === unreadFrom)
       add("unread", () => {
         const line = element("div", "unread", "새 메시지");
         line.setAttribute("role", "separator");
@@ -617,10 +720,10 @@ export function renderTranscript(
       entries[i]?.kind === "tool" &&
       turns[index] !== undefined &&
       turns[i] === turns[index] &&
-      options.unreadFrom !== i;
+      unreadFrom !== i;
     if (entry.kind === "tool" || lead) {
       const run = lead ? [entries[i++]] : [entry];
-      while (i !== options.unreadFrom && entries[i]?.kind === "tool" && turns[i] === turns[index])
+      while (i !== unreadFrom && entries[i]?.kind === "tool" && turns[i] === turns[index])
         run.push(entries[i++]);
       const live = i === entries.length && options.state === "working";
       const signature =
@@ -633,7 +736,7 @@ export function renderTranscript(
       add(
         signature,
         () => {
-          const group = renderRun(run, live, expanded);
+          const group = renderRun(run, live, expanded, context);
           if (!entry.itemId) {
             const old = previous[rows.length]?.node;
             if (
@@ -643,7 +746,7 @@ export function renderTranscript(
               group.open = true;
           }
           if (!lead) return group;
-          const message = renderMessage(entry, controls[index], options.onReply);
+          const message = renderMessage(entry, controls[index], options.onReply, context);
           const actions = message.querySelector(".message-actions");
           message.insertBefore(group, actions);
           if (images.length) message.insertBefore(imageStrip(images, "tool"), actions);
@@ -653,7 +756,7 @@ export function renderTranscript(
       );
       if (!lead && images.length)
         add("images:" + JSON.stringify(images), () => imageStrip(images, "tool"));
-    } else {
+    } else if (entry.kind !== "subagent") {
       const next = entries[i];
       const continues =
         controls[index] === "none" &&
@@ -664,7 +767,7 @@ export function renderTranscript(
       add(
         modeKey(index) + JSON.stringify(entry),
         () => {
-          const message = renderMessage(entry, controls[index], options.onReply);
+          const message = renderMessage(entry, controls[index], options.onReply, context);
           if (message instanceof HTMLDetailsElement && entry.itemId && expanded.has(entry.itemId))
             message.open = true;
           return message;
@@ -683,9 +786,20 @@ export function renderTranscript(
       node.hidden = !!details && details.button.getAttribute("aria-expanded") !== "true";
       details?.children.push(node);
     }
+    for (let n = index; n < i; n++) {
+      for (const group of agents.get(n) ?? []) {
+        add(
+          "agent:" + JSON.stringify(group),
+          () => agentPanel(group, openedAgents.has(group.key), context),
+          group.rows,
+        );
+      }
+    }
     const updated = changes.get(turns[i - 1] ?? "item-" + (i - 1));
     if (updated && updated.end === i - 1)
-      add("changed:" + JSON.stringify([...updated.files]), () => changedRows(updated.files));
+      add("changed:" + changeSignature(updated.files), () =>
+        changedRows(updated.files, context, openedPatches),
+      );
     if (i === afterPrompt) addElapsed();
   }
   if (working && !entries.some((entry) => entry.pending)) {
@@ -725,7 +839,9 @@ export function renderTranscript(
   refreshElapsed(container);
 }
 
-export const transcriptCss = `
+export const transcriptCss =
+  transcriptDetailCss +
+  `
  .transcript {
   --step: calc(var(--chat-ui-size,14px) / 3.5);
   --message-action-size: calc(var(--step)*6);
