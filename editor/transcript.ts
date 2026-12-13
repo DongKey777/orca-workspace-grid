@@ -1,5 +1,6 @@
 import { glyph, replyIcon, fileIcon } from "./glyph";
 import { copyText } from "./clipboard";
+import { commandPreview } from "./command-preview";
 import { element, fileButton, markdown, setMarkdownContext } from "./markdown";
 import { fileHref } from "./file-links";
 import { attachmentCard } from "./attachment-preview";
@@ -8,8 +9,9 @@ import { parseReply, replyChip } from "./reply";
 import { responseLayout, messageTime, type Controls } from "./responses";
 
 import {
-  agentGroups,
-  agentPanel,
+  agentClusters,
+  agentCluster,
+  refreshAgentClocks,
   changedFile,
   changeSignature,
   revealDetail,
@@ -22,6 +24,7 @@ import {
 
 export type Entry = {
   agentKey?: string;
+  agentGroupKey?: string;
   agentLabel?: string;
   agentState?: string;
   roster?: AgentInfo[];
@@ -151,7 +154,9 @@ export function toolSummary(items: Entry[], live?: boolean) {
     const name = item.name || "도구";
     const detail = item.detail || item.text || "";
     const preview =
-      kind === "command" && detail ? detail : [name, detail].filter(Boolean).join(" ");
+      kind === "command"
+        ? commandPreview(detail) || name
+        : [name, detail].filter(Boolean).join(" ");
     return { kind, state, name, detail, preview, output: item.output };
   });
   const active = live ?? lines.some(({ state }) => state === "실행 중" || state === "대기");
@@ -165,7 +170,7 @@ export function toolSummary(items: Entry[], live?: boolean) {
   return {
     sentence:
       !active && lines.length === 1 && lines[0].kind === "command" && lines[0].detail
-        ? lines[0].detail
+        ? lines[0].preview
         : pieces.length
           ? pieces.join(", ") + " 및 " + last
           : last,
@@ -270,7 +275,8 @@ function renderRun(
       : name;
     head.append(glyph(toolKinds[kind][3]));
     if (kind !== "command" || !detail) head.append(element("span", "clip", label));
-    if (detail) head.append(element("span", "clip tool-target", detail));
+    if (detail)
+      head.append(element("span", "clip tool-target", kind === "command" ? preview : detail));
     if (state === "실패" || state === "중단" || (live && state === "실행 중"))
       head.append(element("span", "tool-state", state));
     if (disclosure) {
@@ -529,6 +535,7 @@ export function turnDuration(seconds: number) {
 
 const displayedDay = new WeakMap<HTMLElement, string>();
 export function refreshElapsed(container: HTMLElement) {
+  refreshAgentClocks(container);
   const now = new Date();
   const day = now.toDateString();
   if (displayedDay.get(container) !== day) {
@@ -626,7 +633,7 @@ export function renderTranscript(
   const working = options.state === "working";
   const { turns, controls, folds } = responseLayout(entries, options.state, options.activeTurn);
   // Keep the latest version of each edited file accessible outside folded tool logs.
-  const agents = agentGroups(entries);
+  const agents = agentClusters(entries);
   const changes = new Map<number | string, { end: number; files: ChangeSet }>();
   let unreadFrom = options.unreadFrom;
   if (unreadFrom !== undefined) {
@@ -671,8 +678,20 @@ export function renderTranscript(
       return row;
     });
   };
-  if (afterPrompt === 0) addElapsed();
-  for (let i = 0; i < entries.length;) {
+  // A late child event must not split its parent's tool summary in two.
+  if (
+    unreadFrom !== undefined &&
+    unreadFrom < entries.length &&
+    ["tool", "subagent"].includes(entries[unreadFrom].kind)
+  ) {
+    while (
+      unreadFrom > 0 &&
+      turns[unreadFrom - 1] === turns[unreadFrom] &&
+      ["tool", "subagent"].includes(entries[unreadFrom - 1].kind)
+    )
+      unreadFrom--;
+  }
+  for (let i = 0; i < entries.length; ) {
     if (i === unreadFrom)
       add("unread", () => {
         const line = element("div", "unread", "새 메시지");
@@ -680,6 +699,7 @@ export function renderTranscript(
         line.setAttribute("aria-label", "새 메시지");
         return line;
       });
+    if (i === afterPrompt) addElapsed();
     const index = i;
     const entry = entries[i++];
     const status = entry.settled;
@@ -723,8 +743,12 @@ export function renderTranscript(
       unreadFrom !== i;
     if (entry.kind === "tool" || lead) {
       const run = lead ? [entries[i++]] : [entry];
-      while (i !== unreadFrom && entries[i]?.kind === "tool" && turns[i] === turns[index])
-        run.push(entries[i++]);
+      while (i !== unreadFrom && i < entries.length && turns[i] === turns[index]) {
+        const next = entries[i];
+        if (next.kind === "tool") run.push(next);
+        else if (next.kind !== "subagent") break;
+        i++;
+      }
       const live = i === entries.length && options.state === "working";
       const signature =
         (live ? "live" : "settled") +
@@ -787,11 +811,11 @@ export function renderTranscript(
       details?.children.push(node);
     }
     for (let n = index; n < i; n++) {
-      for (const group of agents.get(n) ?? []) {
+      for (const members of agents.get(n) ?? []) {
         add(
-          "agent:" + JSON.stringify(group),
-          () => agentPanel(group, openedAgents.has(group.key), context),
-          group.rows,
+          "agent:" + JSON.stringify(members),
+          () => agentCluster(members, openedAgents, context),
+          members.flatMap((group) => group.rows),
         );
       }
     }
@@ -800,8 +824,8 @@ export function renderTranscript(
       add("changed:" + changeSignature(updated.files), () =>
         changedRows(updated.files, context, openedPatches),
       );
-    if (i === afterPrompt) addElapsed();
   }
+  if (afterPrompt === entries.length) addElapsed();
   if (working && !entries.some((entry) => entry.pending)) {
     const label = options.activity?.trim() || "작업 중…";
     add("progress:" + label, () => {

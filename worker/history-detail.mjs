@@ -22,30 +22,72 @@ function childInfo(value) {
     key: hash(value.id),
     label: string(value.label, 120),
     ...(status ? { state: status } : {}),
+    ...(validId(value.groupId)
+      ? { groupKey: hash(JSON.stringify([value.groupId, value.parentId])) }
+      : {}),
+    ...(typeof value.background === "boolean" ? { background: value.background } : {}),
+    ...(value.model ? { model: string(value.model, 100) } : {}),
+    ...(value.effort ? { effort: string(value.effort, 40) } : {}),
+    ...(Number.isSafeInteger(value.startedAt) ? { startedAt: value.startedAt } : {}),
+    ...(Number.isSafeInteger(value.settledAt) ? { settledAt: value.settledAt } : {}),
     ...(value.agentType ? { type: string(value.agentType, 80) } : {}),
     ...(Number.isSafeInteger(value.tokens) && value.tokens >= 0 ? { tokens: value.tokens } : {}),
     ...(value.lastMessage ? { result: string(value.lastMessage, 3000) } : {}),
   };
 }
 function announced(body) {
-  if (body.kind !== "message" || body.role !== "assistant") return [];
+  if (body.kind !== "message" || !["assistant", "system"].includes(body.role)) return [];
   return body.blocks.flatMap((block) =>
     block.type === "subagent"
       ? [block]
       : block.type === "subagent-group" && Array.isArray(block.agents)
-        ? block.agents
+        ? block.agents.map((agent) => ({ ...agent, groupId: block.groupId ?? agent.groupId }))
         : [],
   );
 }
 
+// A host announcement includes fallback text for readers that cannot render its block.
+export function isAgentNotice(body) {
+  if (body.kind !== "message" || !["assistant", "system"].includes(body.role)) return false;
+  const blocks = body.blocks.filter((block) => block.type !== "text");
+  return blocks.length === 1 && announced(body).some((agent) => validId(agent?.id));
+}
+
+// Keep names for children whose announcement has just left the live window.
+// A reset replaces the whole page, so these entries never cross conversations.
+export function retainedRoster(page, evicted, removed) {
+  const rows = new Map();
+  const forget = new Set(removed);
+  for (const row of page.subagentRoster ?? [])
+    if (validId(row.entry?.id) && !forget.has(row.itemId)) rows.set(row.entry.id, row);
+  for (const item of evicted) {
+    if (item.agentId != null) continue;
+    for (const entry of announced(item.body)) {
+      if (!validId(entry?.id)) continue;
+      rows.delete(entry.id);
+      const { itemId, sequence, revision } = item;
+      rows.set(entry.id, { itemId, sequence, revision, entry });
+    }
+  }
+  return [...rows.values()].slice(-200);
+}
+
 export function rosterFor(page) {
   const map = new Map();
-  function add(entry) {
+  const sources = new Map();
+  function add(entry, item) {
     const child = childInfo(entry);
-    if (child) map.set(entry.id, child);
+    if (!child) return;
+    const prior = sources.get(entry.id);
+    if (prior && prior.itemId === item.itemId && prior.revision > item.revision) return;
+    sources.set(entry.id, item);
+    map.set(entry.id, child);
   }
-  for (const row of page.subagentRoster ?? []) add(row?.entry);
-  for (const item of page.items) for (const named of announced(item.body)) add(named);
+  for (const row of page.subagentRoster ?? []) add(row?.entry, row);
+  for (const item of page.items) {
+    if (item.agentId != null) continue;
+    for (const named of announced(item.body)) add(named, item);
+  }
   return map;
 }
 
@@ -159,6 +201,7 @@ export function agentRow(item, roster) {
     agentKey: key,
     agentLabel: child?.label || "하위 에이전트 " + key.slice(0, 5),
     ...(child?.state ? { agentState: child.state } : {}),
+    ...(child?.groupKey ? { agentGroupKey: child.groupKey } : {}),
     role: string(body.role, 24) || "system",
     state: string(body.state, 32),
     name: string(body.name, 200) || (body.kind === "diff" ? "Diff" : ""),
@@ -177,7 +220,7 @@ export function historyItem(entry, item, roster) {
     entry.shortened = true;
     entry.hostTruncated = true;
   }
-  const children = announced(item.body)
+  const children = (item.agentId == null ? announced(item.body) : [])
     .slice(0, 40)
     .map((raw) => roster?.get(raw?.id) ?? childInfo(raw))
     .filter(Boolean);

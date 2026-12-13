@@ -1,3 +1,4 @@
+import { retainedRoster } from "./history-detail.mjs";
 import { randomUUID } from "node:crypto";
 import { replyAppend, joinAppend } from "./live-append.mjs";
 import { connectLocal } from "./stream-client.mjs";
@@ -39,6 +40,9 @@ export function mergeEvent(page, event) {
     page = {
       ...page,
       items: rows.slice(-200),
+      ...(rows.length > 200 || batch.removedItemIds.length
+        ? { subagentRoster: retainedRoster(page, rows.slice(0, -200), batch.removedItemIds) }
+        : {}),
       hasOlder: page.hasOlder || rows.length > 200,
       submissions: [...subs.values()].slice(-200),
       liveCursor: batch.cursor,
@@ -46,6 +50,7 @@ export function mergeEvent(page, event) {
   } else return null;
   for (const key of [
     "activity",
+    "backgroundTasks",
     "queuedMessages",
     "queuePause",
     "fence",

@@ -11,6 +11,12 @@ export type AgentInfo = {
   type?: string;
   result?: string;
   tokens?: number;
+  groupKey?: string;
+  model?: string;
+  effort?: string;
+  startedAt?: number;
+  settledAt?: number;
+  background?: boolean;
 };
 type NativeDetail = { detail?: string; output?: string; text?: string; partial: boolean };
 type DetailInput = HistoryContext & {
@@ -103,8 +109,14 @@ export function toolDetail(entry: Entry, context?: HistoryContext) {
   return [body, revealDetail(context, entry, "전체 출력 표시", draw)];
 }
 
-type AgentGroup = { key: string; label: string; info?: AgentInfo; rows: Entry[]; end: number };
-export function agentGroups(entries: Entry[]) {
+export type AgentGroup = {
+  key: string;
+  label: string;
+  info?: AgentInfo;
+  rows: Entry[];
+  end: number;
+};
+export function collectAgents(entries: Entry[]) {
   const groups = new Map<string, AgentGroup>();
   function get(key: string, i: number, label?: string) {
     let group = groups.get(key);
@@ -118,53 +130,109 @@ export function agentGroups(entries: Entry[]) {
   entries.forEach((entry, i) => {
     for (const info of entry.roster ?? []) {
       const group = get(info.key, i, info.label);
-      group.info = info;
+      group.info = { ...group.info, ...info };
       if (info.label) group.label = info.label;
     }
-    if (entry.agentKey) get(entry.agentKey, i, entry.agentLabel).rows.push(entry);
+    if (entry.agentKey) {
+      const group = get(entry.agentKey, i, entry.agentLabel);
+      group.rows.push(entry);
+      if (!group.info && entry.agentGroupKey)
+        group.info = { key: group.key, label: group.label, groupKey: entry.agentGroupKey };
+      if (entry.agentLabel && !group.info?.label) group.label = entry.agentLabel;
+      if (entry.agentState && group.info) group.info.state = entry.agentState;
+    }
   });
-  const grouped = new Map<number, AgentGroup[]>();
+  return groups;
+}
+
+// Keep each group at its announcement. Child messages can arrive long after it.
+export function agentClusters(entries: Entry[]) {
+  const groups = collectAgents(entries);
+  const anchors = new Map<string, number>();
+  entries.forEach((entry, index) => {
+    for (const agent of entry.roster ?? [])
+      if (!anchors.has(agent.key)) anchors.set(agent.key, index);
+  });
+  const clusters = new Map<string, { at: number; members: AgentGroup[] }>();
   for (const group of groups.values()) {
-    const list = grouped.get(group.end) ?? [];
-    list.push(group);
-    grouped.set(group.end, list);
+    const key = group.info?.groupKey ?? group.key;
+    const at = anchors.get(group.key) ?? group.end;
+    const cluster = clusters.get(key) ?? { at, members: [] as AgentGroup[] };
+    cluster.at = Math.min(cluster.at, at);
+    cluster.members.push(group);
+    clusters.set(key, cluster);
   }
-  return grouped;
+  const byIndex = new Map<number, AgentGroup[][]>();
+  for (const { at, members } of clusters.values()) {
+    const list = byIndex.get(at) ?? [];
+    list.push(members);
+    byIndex.set(at, list);
+  }
+  return byIndex;
 }
 
 const states: Record<string, string> = {
   working: "작업 중",
-  idle: "대기",
-  completed: "완료",
+  idle: "유휴",
+  completed: "완료됨",
   failed: "실패",
-  stopped: "중단됨",
-  unverifiable: "상태 미확인",
+  stopped: "중지됨",
+  unverifiable: "상태 확인 불가",
 };
+
+function agentState({ info, rows }: AgentGroup) {
+  const state = info?.state ?? rows.at(-1)?.agentState;
+  return state && Object.hasOwn(states, state) ? state : "unverifiable";
+}
+
+function agentIcon(state: string) {
+  const icon = element("span", "agent-icon");
+  icon.setAttribute("aria-hidden", "true");
+  icon.append(
+    glyph(
+      "M6 8h12a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2ZM8 4h4v4M9 13v2m6-2v2M2 14h2m16 0h2",
+    ),
+  );
+  if (state === "working" || state === "failed") {
+    const badge = element("span", "agent-badge");
+    badge.dataset.eventBadge = state === "working" ? "running" : "failed";
+    icon.append(badge);
+  }
+  return icon;
+}
+
+function tokens(count: number) {
+  return count.toLocaleString("ko-KR") + " 토큰";
+}
+
 export function agentPanel(group: AgentGroup, open: boolean, context?: HistoryContext) {
   const { key, label, rows, info } = group;
   const box = element("details", "agent-log");
   box.dataset.agent = key;
   const header = element("summary");
-  const state = states[info?.state ?? rows.at(-1)?.agentState ?? ""];
-  header.append(
-    glyph(
-      "M6 8h12a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2ZM8 4h4v4M9 13v2m6-2v2M2 14h2m16 0h2",
-    ),
-    element("span", "clip", label),
-  );
-  if (state) header.append(element("span", "agent-state", state));
-  header.append(glyph("m9 6 6 6-6 6"));
+  const state = agentState(group);
+  const facts = [
+    info?.type,
+    info?.model,
+    info?.effort,
+    info?.tokens !== undefined ? tokens(info.tokens) : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  header.append(agentIcon(state), element("span", "agent-name clip", label));
+  const actions = element("span", "agent-actions");
+  actions.append(glyph("m9 6 6 6-6 6", "agent-chevron"));
+  if (info?.startedAt) {
+    const time = new Date(info.startedAt);
+    if (Number.isFinite(time.getTime())) {
+      const display = time.toLocaleTimeString("ko-KR", { hour: "numeric", minute: "2-digit" });
+      actions.append(element("time", "", display));
+    }
+  }
+  header.append(actions);
   box.append(header);
-  header.title =
-    "하위 에이전트 · " +
-    [
-      label,
-      info?.type,
-      state,
-      info?.tokens !== undefined ? info.tokens.toLocaleString("ko-KR") + " 토큰" : "",
-    ]
-      .filter(Boolean)
-      .join(" · ");
+  header.title = ["하위 에이전트", label, states[state], facts].filter(Boolean).join(" · ");
+  header.setAttribute("aria-label", header.title);
   const feed = element("div", "agent-feed");
   for (const row of rows) {
     const section = element("div", "agent-step");
@@ -194,12 +262,109 @@ export function agentPanel(group: AgentGroup, open: boolean, context?: HistoryCo
     }
     feed.append(section);
   }
-  if (!rows.length)
-    feed.append(
-      element("div", "agent-step", info?.result || "현재 기록에 표시할 대화가 없습니다."),
-    );
+  if (info?.result && !rows.some((row) => row.text === info.result)) {
+    const result = element("div", "agent-step prose");
+    markdown(result, info.result);
+    feed.append(result);
+  }
+  if (facts) feed.append(element("span", "agent-verb", facts));
+  if (!feed.childElementCount)
+    feed.append(element("div", "agent-step", "현재 기록에 표시할 대화가 없습니다."));
   box.append(feed);
   box.open = open;
+  return box;
+}
+
+const warnings = ["failed", "stopped", "unverifiable"];
+
+function duration(ms: number) {
+  const seconds = Math.max(0, Math.floor(ms / 1000));
+  const minutes = Math.floor(seconds / 60);
+  const hours = Math.floor(minutes / 60);
+  return (
+    (hours ? hours + "h " : "") + (minutes ? (minutes % 60) + "m " : "") + (seconds % 60) + "s"
+  );
+}
+
+// Count simultaneous runs once and exclude gaps when no member was working.
+function agentClock(groups: AgentGroup[]) {
+  const intervals: [number, number][] = [];
+  for (const group of groups) {
+    const start = group.info?.startedAt;
+    const end = agentState(group) === "working" ? Infinity : group.info?.settledAt;
+    if (start === undefined || end === undefined) return;
+    intervals.push([start, end]);
+  }
+  let elapsed = 0;
+  let through = 0;
+  const clock = element("span", "agent-clock");
+  for (const [start, end] of intervals.sort((a, b) => a[0] - b[0])) {
+    const from = Math.max(start, through);
+    if (end === Infinity) {
+      clock.dataset.start = String(from - elapsed);
+      elapsed += Date.now() - from;
+      break;
+    }
+    elapsed += Math.max(0, end - from);
+    through = Math.max(through, end);
+  }
+  clock.textContent = " · " + duration(elapsed);
+  return clock;
+}
+
+export function refreshAgentClocks(container: HTMLElement) {
+  for (const time of container.querySelectorAll<HTMLElement>(".agent-clock[data-start]")) {
+    const value = " · " + duration(Date.now() - Number(time.dataset.start));
+    if (time.textContent !== value) time.textContent = value;
+  }
+}
+
+export function agentCluster(
+  groups: AgentGroup[],
+  opened: Set<string | undefined>,
+  context?: HistoryContext,
+): HTMLElement {
+  const first = groups[0];
+  if (groups.length === 1) return agentPanel(first, opened.has(first.key), context);
+  const key = "group:" + (first.info?.groupKey ?? first.key);
+  const box = element("details", "agent-log agent-cluster");
+  box.dataset.agent = key;
+  const counts = new Map<string, number>();
+  for (const group of groups) {
+    const state = agentState(group);
+    counts.set(state, (counts.get(state) ?? 0) + 1);
+  }
+  const working = counts.has("working");
+  const warning = warnings.find((state) => counts.has(state));
+  const verdict = working ? "working" : (warning ?? (counts.has("idle") ? "idle" : "completed"));
+  const headline = "하위 에이전트 " + groups.length + "개 " + (working ? "시작" : "실행");
+  const count = (state: string) => counts.get(state) + "개 " + states[state];
+  const status = verdict === "completed" ? states.completed : count(verdict);
+  const alert = working && warning ? " +" + count(warning) : "";
+  const header = element("summary");
+  const title = element("span", "agent-cluster-title");
+  title.append(
+    element("span", "agent-name", headline),
+    " ",
+    element("span", "agent-state", "· " + status + alert),
+  );
+  const clock = agentClock(groups);
+  if (clock) title.append(clock);
+  const used = groups.flatMap(({ info }) => (info?.tokens !== undefined ? [info.tokens] : []));
+  if (used.length)
+    title.append(element("span", "agent-tokens", " · " + tokens(used.reduce((a, b) => a + b))));
+  header.append(agentIcon(verdict), title, glyph("m9 6 6 6-6 6", "agent-chevron"));
+  header.title = headline + " · " + status + alert;
+  const members = element("div", "agent-members");
+  const labels = new Set<string>();
+  for (const group of groups) {
+    let label = group.label;
+    for (let i = 2; labels.has(label); i++) label = group.label + " " + i;
+    labels.add(label);
+    members.append(agentPanel({ ...group, label }, opened.has(group.key), context));
+  }
+  box.append(header, members);
+  box.open = opened.has(key);
   return box;
 }
 
@@ -298,12 +463,27 @@ export function changedFile(
 export const transcriptDetailCss = `
 .transcript .read-entire{display:flex;padding:3px 6px;font-size:var(--secondary-size);color:var(--quiet);margin:var(--step) 0}
 .transcript .steer-note{color:var(--quiet);font-size:var(--secondary-size);margin-top:var(--step)}
-.transcript .agent-log{font-size:var(--chat-size);color:var(--quiet);padding:0 var(--step)}
-.transcript .agent-log>summary{display:flex;gap:6px;align-items:center}
-.transcript .agent-log>summary>:last-child{margin-left:auto}
-.transcript .agent-log[open]>summary>:last-child,.transcript .patch-toggle[aria-expanded=true] svg{transform:rotate(90deg)}
-.transcript .agent-state{font-size:var(--secondary-size);flex:none}
-.transcript .agent-feed{margin-left:7px;border-left:1px solid var(--line);padding-left:12px;overflow:auto;scrollbar-width:thin;max-height:min(450px,48cqh)}
+.transcript .agent-log{font-size:var(--chat-size);color:var(--quiet);min-width:0}
+.transcript .agent-log>summary{font-family:var(--app-font);position:relative;align-items:flex-start;padding:0;container:agent-header / inline-size}
+.transcript .agent-icon,.transcript .agent-cluster>summary>.agent-chevron{display:flex;position:relative;flex:none;margin-top:calc(var(--step)*1.25)}
+.transcript .agent-badge{position:absolute;bottom:calc(-1*var(--step));right:calc(-1*var(--step));display:grid;place-items:center;width:calc(var(--step)*2.5);aspect-ratio:1;border-radius:50%;background:var(--paper)}
+.transcript .agent-badge::before{content:"";box-sizing:border-box;width:calc(var(--step)*1.75);aspect-ratio:1;border-radius:50%}
+.transcript .agent-badge[data-event-badge=running]::before{color:var(--orca-agent-working,light-dark(#d8772d,#eeb06a));border:1.5px solid color-mix(in srgb,currentColor 30%,transparent);border-top-color:currentColor;border-left-color:currentColor}
+.transcript .agent-badge[data-event-badge=failed]::before{background:var(--danger);color:var(--paper);content:"×";font:700 7px/1 sans-serif;text-align:center}
+@media(prefers-reduced-motion:no-preference){.transcript .agent-badge[data-event-badge=running]::before{animation:grid-chat-spin 1s linear infinite}}
+.transcript .agent-name{color:var(--text)}
+.transcript .agent-actions{position:absolute;top:0;right:0;height:calc(var(--step)*6);display:flex;align-items:center;gap:6px;padding-left:8px;background:var(--paper);font-size:var(--secondary-size)}
+@media(hover:hover){.transcript .agent-log:not([open])>summary:not(:hover,:focus-visible) .agent-actions{opacity:0;pointer-events:none}}
+.transcript .agent-log[open]>summary .agent-chevron,.transcript .patch-toggle[aria-expanded=true] svg{transform:rotate(90deg)}
+.transcript .agent-state{display:inline-block}
+.transcript .agent-cluster-title{min-width:0;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.transcript .agent-cluster>summary>.agent-chevron{margin-left:calc(-.5*var(--step))}
+.transcript .agent-clock,.transcript .agent-tokens,.transcript .agent-actions time{display:none}
+@container agent-header (min-width:24rem){.transcript .agent-clock,.transcript .agent-actions time{display:inline}}
+@container agent-header (min-width:28rem){.transcript .agent-tokens{display:inline}}
+.transcript .agent-members,.transcript .agent-feed{margin:var(--step) 0 0 calc(var(--step)*5)}
+.transcript .agent-members{display:flex;flex-direction:column;gap:var(--step)}
+.transcript .agent-feed{overflow:auto;scrollbar-width:thin;max-height:min(450px,48cqh)}
 .transcript .agent-step{color:var(--text);padding:5px 0;min-width:0}
 .transcript .agent-verb{color:var(--quiet);display:block;margin-bottom:2px;font-size:var(--secondary-size)}
 .transcript .agent-step .tool-detail{margin-left:0}

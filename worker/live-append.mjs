@@ -39,6 +39,7 @@ export function replyAppend(before, after, event) {
     "fence",
     "working",
     "activity",
+    "backgroundTasks",
     "latestTurn",
     "queuedMessages",
     "queuePause",

@@ -1,5 +1,12 @@
 import { transcriptItems } from "./steer.mjs";
-import { agentRow, historyItem, rosterFor, embeddedRows } from "./history-detail.mjs";
+import { workerList } from "./worker-list.mjs";
+import {
+  agentRow,
+  historyItem,
+  rosterFor,
+  embeddedRows,
+  isAgentNotice,
+} from "./history-detail.mjs";
 import { questionReceipt } from "./questions.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { cardsFor, queueParams, fingerprint } from "./queue-model.mjs";
@@ -91,6 +98,7 @@ function toolFile(body) {
 function projectItem(item, prompts, imageRef, attachments, roster) {
   if (item.agentId != null) return agentRow(item, roster);
   const b = item.body;
+  if (isAgentNotice(b)) return { kind: "subagent" };
   if (b.kind === "message") {
     if (!["user", "assistant", "system", "reasoning"].includes(b.role)) return;
     const images = b.blocks.filter((block) => block.type === "image-ref").map(imageRef);
@@ -430,6 +438,7 @@ export async function nativeHistory(
     ...(activeTurn ? { activeTurn } : {}),
     turnKey: currentTurnKey(target, page),
     entries,
+    workers: workerList(page, roster),
     limited: page.hasOlder,
     state: prompts.size ? "waiting" : working ? "working" : "done",
     ...(working && turn?.state === "running" && Number.isFinite(turn.startedAt)

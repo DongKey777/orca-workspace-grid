@@ -119,6 +119,7 @@ function mockOrca({ saved, remembered, backups }) {
                   { kind: "message", role: "assistant", itemId: "reply", text: test.liveText },
                 ],
                 truncated: false,
+                ...test.timeline,
               };
             return {
               id: a.id,
@@ -211,6 +212,72 @@ function mockOrca({ saved, remembered, backups }) {
       },
     },
   };
+}
+
+async function mixedTimeline(page) {
+  await page.evaluate(() => {
+    const turn = "a".repeat(64);
+    const key = "b".repeat(64);
+    const label = "native_count_check";
+    const agent = { key, label, state: "working", groupKey: "c".repeat(64) };
+    const commands = Array.from({ length: 6 }, (_, index) => ({
+      kind: "tool",
+      itemId: "command-" + index,
+      turn,
+      name: "shell",
+      state: index === 5 ? "running" : "completed",
+      detail: "/bin/zsh -lc 'echo step-" + index + "'",
+    }));
+    const child = { kind: "subagent", turn, agentKey: key, role: "assistant" };
+    testGrid.timeline = {
+      version: "mixed",
+      activeTurn: turn,
+      entries: [
+        { kind: "message", turn, role: "assistant", text: "명령과 에이전트 상태를 확인할게." },
+        commands[0],
+        { kind: "subagent", turn, itemId: "launch", roster: [agent] },
+        commands[1],
+        { ...child, itemId: "child-1", text: "하위 작업 시작" },
+        ...commands.slice(2),
+        { ...child, itemId: "child-2", text: "하위 작업 진행" },
+      ],
+      workers: [{ key, label, kind: "agent", state: "working" }],
+    };
+    testGrid.changed({ ids: [testGrid.liveId] });
+  });
+  const pane = page.locator('[data-slot="0"]');
+  const pill = pane.locator("[data-worker-dock-pill]");
+  await pill.waitFor();
+  assert.equal(await pill.innerText(), "1개 실행 중");
+  assert.equal(await pane.locator(".tool-group").count(), 1);
+  assert.equal(await pane.locator(".tool-title").innerText(), "명령 6개 실행 중");
+  assert.equal(await pane.locator(".tool-latest").innerText(), "echo step-5");
+  assert.doesNotMatch(await pane.innerText(), /\/bin\/zsh|Ran subagent/);
+  const agent = pane.locator("details.agent-log");
+  assert.equal(await agent.count(), 1);
+  assert.equal(await agent.locator("summary .agent-name").innerText(), "native_count_check");
+  await pill.click();
+  const row = pane.locator("[data-worker-dock-row]");
+  assert.equal(await row.count(), 1);
+  await row.click();
+  await agent.getByText("하위 작업 진행", { exact: true }).waitFor();
+  assert.equal(await agent.locator(".agent-step").count(), 2);
+  assert.equal(await pill.getAttribute("aria-expanded"), "false");
+  await page.evaluate(() => {
+    const timeline = testGrid.timeline;
+    timeline.version = "done";
+    timeline.state = "done";
+    timeline.workers = [];
+    delete timeline.activeTurn;
+    for (const entry of timeline.entries) {
+      if (entry.kind === "tool") entry.state = "completed";
+      if (entry.roster) entry.roster[0].state = "completed";
+    }
+    testGrid.changed({ ids: [testGrid.liveId] });
+  });
+  await pill.waitFor({ state: "hidden" });
+  assert.equal(await pane.locator(".tool-title").innerText(), "명령 6개 실행함");
+  console.log("PASS six interleaved commands, one agent disclosure and live worker count");
 }
 
 async function interactiveQuestions(page) {
@@ -600,6 +667,7 @@ async function run() {
     });
     await page.getByText("누락 복구", { exact: true }).first().waitFor();
     console.log("PASS direct reply append without reread and recovery on a skipped revision");
+    await mixedTimeline(page);
     await mount();
     await at(".stream-later").click();
     await at(".recent:visible").first().click();

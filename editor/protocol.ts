@@ -1,3 +1,4 @@
+import type { WorkerItem } from "./worker-dock";
 import type { QuestionPrompt, Answer } from "./questions";
 import type { Entry } from "./transcript";
 import type { SideFile } from "./side-file";
@@ -34,6 +35,7 @@ export type History =
       version: string;
       unchanged?: false;
       entries: Entry[];
+      workers?: WorkerItem[];
       state?: string;
       queue?: QueueView;
       startedAt?: number;

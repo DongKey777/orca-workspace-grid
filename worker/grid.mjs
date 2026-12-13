@@ -211,10 +211,19 @@ function history(id, result, limit) {
   const entries = [];
   let available =
     MAX_RESPONSE -
+    (result.workers ? Buffer.byteLength(JSON.stringify(result.workers)) : 0) -
     (result.queue ? Buffer.byteLength(JSON.stringify(result.queue)) : 0) -
     (result.question ? Buffer.byteLength(JSON.stringify(result.question)) : 0);
-  let truncated = Boolean(result.limited) || result.entries.length > limit;
-  for (const raw of result.entries.slice(-limit).reverse()) {
+  // A child feed belongs to a single disclosure. Its steps should not push
+  // parent commands out of the summary. The byte cap still applies to both.
+  let truncated = Boolean(result.limited);
+  let foreground = 0;
+  for (let index = result.entries.length - 1; index >= 0; index--) {
+    const raw = result.entries[index];
+    if (!(raw?.kind === "subagent" && raw.agentKey) && ++foreground > limit) {
+      truncated = true;
+      break;
+    }
     const entry = project(raw);
     if (!entry) {
       truncated = true;
@@ -234,6 +243,7 @@ function history(id, result, limit) {
     ...(result.scope && result.draftKey ? { draftKey: result.draftKey } : {}),
     ...(result.state ? { state: label(result.state, 32) } : {}),
     entries: entries.reverse(),
+    ...(result.workers?.length ? { workers: result.workers } : {}),
     ...(result.queue ? { queue: result.queue } : {}),
     ...(result.scope && result.question ? { question: result.question } : {}),
     ...(result.startedAt ? { startedAt: result.startedAt } : {}),

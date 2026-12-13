@@ -1,3 +1,4 @@
+import { createWorkerDock, workerDockCss } from "./worker-dock";
 import { createSlash, slashCss } from "./slash";
 import { createFind, findCss } from "./find";
 import { restoreChat, backUpChat, flushChat } from "./chat-recovery";
@@ -56,6 +57,7 @@ style(
     menuCss +
     railCss +
     queueCss +
+    workerDockCss +
     questionCss +
     slashCss +
     findCss +
@@ -667,6 +669,7 @@ class Cell {
   empty = el("div", "empty");
   body = el("div", "body");
   stream = el("div", "transcript");
+  workerDock = createWorkerDock(this.stream);
   finder = createFind(
     this.stream,
     () => ({
@@ -765,7 +768,7 @@ class Cell {
     inner.append(this.pick, this.recentButton);
     this.empty.append(inner);
 
-    this.body.append(this.finder.bar, this.stream, this.bottom);
+    this.body.append(this.finder.bar, this.stream, this.bottom, this.workerDock.node);
     this.stream.tabIndex = 0;
     for (const type of ["click", "auxclick", "contextmenu"] as const)
       this.stream.addEventListener(type, (event) => this.openFile(event));
@@ -1025,6 +1028,7 @@ class Cell {
     void flushChat(this.draft);
     this.slash.dispose();
     this.finder.dispose();
+    this.workerDock.dispose();
     this.options.dispose();
     this.attachments.dispose();
     this.queue.dispose();
@@ -1418,6 +1422,7 @@ class Cell {
         activity: data.activity,
       };
       this.renderHistory();
+      this.workerDock.update(data.workers ?? [], data.scope);
       if (!this.following) {
         if (anchor?.isConnected && offset !== undefined) {
           this.stream.scrollTop += anchor.getBoundingClientRect().top - offset;
