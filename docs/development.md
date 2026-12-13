@@ -3,6 +3,7 @@
 저장소 루트에서 실행합니다. Orca CLI가 설치된 Mac이 필요합니다. 플러그인의 단위 테스트도 사용자 계정 권한으로 코드를 실행하므로 소스를 먼저 확인하세요.
 
 ```sh
+node tools/vendor/worker.mjs --check
 orca plugin types .
 orca plugin validate .
 orca plugin check .
@@ -10,11 +11,14 @@ orca plugin test .
 node tools/vendor/verify.mjs
 node tools/vendor/monaco.mjs
 node tools/vendor/rich.mjs
+node tools/vendor/md-verify.mjs
 python3 -B -m unittest tools.test_release
 python3 -B tools/release.py --check
 ```
 
 [스트리밍 코드](vendor.md), [Monaco](monaco.md), [Markdown 편집기](rich.md) 문서에서 원본 버전과 빌드 방법을 확인할 수 있습니다. `.orca/` 안의 타입 정의는 Orca가 생성하며 저장소에 포함하지 않습니다.
+
+[워커 재빌드](worker.md) 절차에 따라 소스와 실행 파일이 일치하는지 확인하세요.
 
 ## 화면 테스트
 
@@ -24,6 +28,7 @@ python3 -B tools/release.py --check
 npm install --no-save --package-lock=false playwright@1.64.1 esbuild@0.28.2
 npx playwright install chromium
 node tools/ui-smoke.cjs
+node tools/composer-input.test.cjs
 ```
 
 이미 Chromium이 설치돼 있다면 `CHROME_PATH`에 실행 파일을 지정할 수 있습니다. 실제 Orca에서 확인할 때는 빈 테스트 프로필과 테스트용 세션을 사용하세요. 프로젝트별로 같은 이름의 파일을 만들고 각 칸에서 올바른 파일과 줄이 열리는지, Grid로 돌아온 뒤 배치가 유지되는지 확인하세요.
