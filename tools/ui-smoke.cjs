@@ -214,6 +214,98 @@ function mockOrca({ saved, remembered, backups }) {
   };
 }
 
+async function olderHistory(page) {
+  await page.evaluate(() => {
+    const grid = window.testGrid;
+    const request = orca.plugin.request;
+    const message = (text) => ({ itemId: text, kind: "message", role: "assistant", text });
+    grid.liveId = "example-chat-0";
+    grid.timeline = {
+      state: "done",
+      entries: [message("Newest message")],
+      older: "empty",
+    };
+    grid.pages = [];
+    let failOnce = true;
+    orca.plugin.request = async (method, input) => {
+      if (method !== "grid.older") return request(method, input);
+      const { id, token } = input;
+      grid.pages.push(token);
+      const page = { id, scope: id, entries: [] };
+      if (token === "empty") {
+        await new Promise((resolve) => (grid.releaseOlder = resolve));
+        return { ...page, older: "middle" };
+      }
+      if (token === "middle") {
+        page.entries = Array.from({ length: 50 }, (_, i) => message("Middle " + i));
+        return { ...page, older: "oldest" };
+      }
+      if (token !== "oldest") throw Error("unexpected page token");
+      if (failOnce) {
+        failOnce = false;
+        throw { code: "invalid_params" };
+      }
+      return { ...page, entries: [message("Oldest message")] };
+    };
+  });
+  const pane = page.locator('[data-slot="0"]');
+  const stream = pane.locator(".transcript");
+  const calls = () => page.evaluate(() => testGrid.pages);
+  const frames = () =>
+    page.evaluate(
+      () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))),
+    );
+  await pane.locator(".pick").click();
+  await page.locator(".picker .result").filter({ hasText: "First" }).click();
+  await stream.getByText("Newest message", { exact: true }).waitFor();
+  assert.equal(await stream.evaluate((s) => s.scrollHeight === s.clientHeight), true);
+  assert.equal(await pane.getByRole("button", { name: /이전 대화/ }).count(), 0);
+  await stream.hover();
+  await page.mouse.wheel(0, 120);
+  await page.keyboard.down("Control");
+  await page.mouse.wheel(0, -120);
+  await page.keyboard.up("Control");
+  await frames();
+  assert.deepEqual(await calls(), []);
+
+  await page.mouse.wheel(0, -120);
+  await page.waitForFunction(() => !!testGrid.releaseOlder);
+  await page.mouse.wheel(0, -120);
+  await page.mouse.wheel(0, -120);
+  await frames();
+  assert.deepEqual(await calls(), ["empty"]);
+  await page.evaluate(() => testGrid.releaseOlder());
+  const anchor = stream.getByText("Middle 0", { exact: true });
+  await anchor.waitFor();
+  await frames();
+  assert.deepEqual(await calls(), ["empty", "middle"]);
+  assert.equal(await stream.evaluate((s) => s.scrollTop > 0), true);
+
+  await page.mouse.wheel(0, -10000);
+  const status = pane.locator(".history-status");
+  await status.filter({ hasText: "다시 시도" }).waitFor();
+  await page.waitForFunction(
+    () => document.querySelector('[data-slot="0"] .transcript').scrollTop === 0,
+  );
+  assert.deepEqual(await calls(), ["empty", "middle", "oldest"]);
+  const before = await anchor.boundingBox();
+  await page.mouse.wheel(0, -1);
+  await stream.getByText("Oldest message", { exact: true }).waitFor();
+  await status.waitFor({ state: "hidden" });
+  await frames();
+  assert.ok(Math.abs((await anchor.boundingBox()).y - before.y) < 2);
+  assert.equal(await anchor.count(), 1);
+  await page.mouse.wheel(0, -10000);
+  await frames();
+  assert.deepEqual(await calls(), ["empty", "middle", "oldest", "oldest"]);
+  await pane.locator(".latest").click();
+  await page.waitForFunction(() => {
+    const s = document.querySelector('[data-slot="0"] .transcript');
+    return s.scrollHeight - s.clientHeight - s.scrollTop < 2;
+  });
+  console.log("PASS upward wheel on short history, empty page, retry at top, anchor and latest");
+}
+
 async function imageRecovery(page) {
   await page.evaluate(() => {
     const original = orca.plugin.request;
@@ -819,6 +911,7 @@ async function run() {
     assert.deepEqual(await opened(), []);
     console.log("PASS optional live setup, no automatic pairing or chat reads, skip remembered");
 
+    await olderHistory(page);
     await mount();
     await page.keyboard.press("Escape");
     await at('[data-slot="0"] .pick').click();

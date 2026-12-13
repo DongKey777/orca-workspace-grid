@@ -29,6 +29,7 @@ export type ReplyAppend = {
   offset: number;
   text: string;
 };
+export type OlderPage = { id: string; scope: string; older?: string; entries: Entry[] };
 export type History =
   | {
       id: string;
@@ -59,7 +60,7 @@ declare module "orca" {
     "grid.toggle": { input: Record<string, never>; output: { outcome: string } };
     "grid.older": {
       input: { id: string; token: string };
-      output: { id: string; scope: string; older?: string; entries: Entry[] };
+      output: OlderPage;
     };
     "grid.options": {
       input:

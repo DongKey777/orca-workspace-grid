@@ -464,3 +464,32 @@ test("stored text attachment cards do not expose raw upload paths or read conten
   assert.equal(received.length, 0);
   await assert.rejects(grid.preview({ key: entries[0].files[0].key }, undefined, "panel-two"));
 });
+
+test("an empty history page with only a nextCursor keeps the previous conversation reachable", async () => {
+  const { grid, page } = fixture();
+  const panel = "older-panel";
+  const item = (sequence) => ({
+    itemId: "message-" + sequence,
+    sequence,
+    body: {
+      kind: "message",
+      role: "assistant",
+      blocks: [{ type: "text", text: "row " + sequence }],
+    },
+  });
+  page.items = [item(8)];
+  page.hasOlder = true;
+  const latest = await grid.read({ id }, undefined, panel);
+  assert.ok(latest.older);
+  page.direction = "before";
+  page.items = [];
+  page.window = { nextCursor: { epoch: page.epoch, sequence: 6 } };
+  const gap = await grid.older({ id, token: latest.older }, undefined, panel);
+  assert.deepEqual(gap.entries, []);
+  assert.ok(gap.older && gap.older !== latest.older);
+  page.items = [item(5)];
+  page.hasOlder = false;
+  const previous = await grid.older({ id, token: gap.older }, undefined, panel);
+  assert.equal(previous.entries[0].text, "row 5");
+  assert.equal(previous.older, undefined);
+});

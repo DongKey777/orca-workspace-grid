@@ -1,3 +1,4 @@
+import { historyBoundary } from "./older.mjs";
 import { transcriptItems } from "./steer.mjs";
 import { workerList } from "./worker-list.mjs";
 import {
@@ -439,7 +440,7 @@ export async function nativeHistory(
       ? { draftKey: hash(["draft-v1", target.sessionId, target.worktreeId, page.epoch]) }
       : {}),
     epoch: page.epoch,
-    firstSequence: page.items[0]?.sequence ?? page.window?.oldest?.sequence,
+    firstSequence: historyBoundary(page),
     live: !!livePage,
     ...(promptSuggestion ? { promptSuggestion } : {}),
     ...(question ? { question } : {}),

@@ -13,7 +13,7 @@ function owner(target) {
   return JSON.stringify([target.runtimeId, target.sessionId, target.worktreeId, target.agent]);
 }
 
-function boundary(page) {
+export function historyBoundary(page) {
   // Live batches can retire the first row without updating the snapshot's window.
   const first = page.items?.[0];
   if (first) return first.sequence;
@@ -33,7 +33,7 @@ export function createOlder(call, targetFor) {
         tokens.delete(key);
     }
     if (page.hasOlder !== true) return;
-    const sequence = boundary(page);
+    const sequence = historyBoundary(page);
     if (!Number.isSafeInteger(sequence) || sequence < 1) return;
     const cursor = { epoch: page.epoch, sequence };
     const token = createHmac("sha256", secret)
@@ -87,7 +87,7 @@ export function createOlder(call, targetFor) {
     const current = await targetFor(id, signal, false);
     if (signal?.aborted) refuse("cancelled");
     if (owner(current) !== entry.scope || !tokens.has(token)) refuse("conflict");
-    const next = boundary(page);
+    const next = historyBoundary(page);
     const more = next < entry.cursor.sequence && register(id, target, page, caller);
     return { page, target, ...(more ? { token: more } : {}) };
   }

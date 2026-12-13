@@ -562,8 +562,7 @@ export function renderTranscript(
     context?: HistoryContext;
     onReply?: ReplyTo;
     truncated: boolean;
-    older?: () => void;
-    olderFailed?: boolean;
+    older?: boolean;
     unreadFrom?: number;
     startedAt?: number;
     activity?: string;
@@ -615,18 +614,7 @@ export function renderTranscript(
     const node = cache.get(signature)?.shift() ?? create();
     rows.push({ signature, node, source });
   }
-  if (options.older)
-    add(options.olderFailed ? "older-retry" : "older", () => {
-      const button = element(
-        "button",
-        "history-older",
-        options.olderFailed ? "이전 대화 다시 불러오기" : "이전 대화 불러오기",
-      );
-      button.type = "button";
-      button.onclick = () => options.older?.();
-      return button;
-    });
-  else if (options.truncated)
+  if (!options.older && options.truncated)
     add("limit", () =>
       element("div", "notice history-note", "일부 기록은 원본 채팅에서 확인하세요."),
     );
@@ -880,7 +868,6 @@ export const transcriptCss =
   color:var(--text);background:var(--paper);overflow-wrap:anywhere;user-select:text;-webkit-user-select:text;
 }
 .transcript > *{margin:0;min-width:0}
-.transcript .history-older{display:flex;margin:0 auto;font-size:var(--secondary-size);color:var(--quiet)}
 .transcript > *+*{margin-top:calc(var(--step)*4)}
 .transcript > :is(.turn-elapsed,.turn-status)+:is(.tool-group,.thought),.transcript > .continues:not([hidden])+:is(.reply,.tool-group,.thought){margin-top:calc(var(--step)*2)}
 .transcript :is(.prompt,.reply){position:relative}

@@ -25,6 +25,7 @@ import { registerGridShortcut } from "./grid-shortcut";
 import {
   type Session,
   type QueueView,
+  type OlderPage,
   type ReplyAppend,
   type PromptSuggestion,
   describeError,
@@ -528,8 +529,8 @@ class Cell {
   entries: Entry[] = [];
   scope?: string;
   older?: string;
-  olderBusy = false;
-  olderFailed = false;
+  private olderRequest?: AbortController;
+  private historyStatus = el("div", "history-status");
   expandedHistory = false;
   renderState: Parameters<typeof renderTranscript>[2] = { state: "", truncated: false };
   settings?: SessionOptions;
@@ -777,12 +778,65 @@ class Cell {
     inner.append(this.pick, this.recentButton);
     this.empty.append(inner);
 
-    this.body.append(this.finder.bar, this.stream, this.bottom, this.workerDock.node);
+    this.historyStatus.setAttribute("role", "status");
+    this.historyStatus.hidden = true;
+    this.body.append(
+      this.finder.bar,
+      this.stream,
+      this.bottom,
+      this.workerDock.node,
+      this.historyStatus,
+    );
     this.stream.tabIndex = 0;
     for (const type of ["click", "auxclick", "contextmenu"] as const)
       this.stream.addEventListener(type, (event) => this.openFile(event));
     this.stream.addEventListener("grid-image-size", () => this.end());
     this.stream.setAttribute("aria-label", "대화 기록");
+    // At the upper edge (including a pane too short to scroll), an upward
+    // wheel gesture fires no scroll event. Leave native scrolling untouched.
+    this.stream.addEventListener(
+      "wheel",
+      (event) => {
+        if (
+          event.ctrlKey ||
+          event.metaKey ||
+          event.shiftKey ||
+          event.defaultPrevented ||
+          event.deltaY >= 0 ||
+          Math.abs(event.deltaX) > Math.abs(event.deltaY) ||
+          this.stream.scrollTop > (this.historyStatus.hidden ? 1 : 600) ||
+          !this.older
+        )
+          return;
+        for (
+          let node = event.target as Element | null;
+          node && node !== this.stream;
+          node = node.parentElement
+        ) {
+          if (node.scrollHeight <= node.clientHeight) continue;
+          const style = getComputedStyle(node);
+          if (
+            /^(auto|scroll)$/.test(style.overflowY) &&
+            (node.scrollTop > 0 || style.overscrollBehaviorY !== "auto")
+          )
+            return;
+        }
+        void this.fetchOlder();
+      },
+      { passive: true },
+    );
+    this.stream.addEventListener("keydown", (event) => {
+      if (
+        event.target === this.stream &&
+        this.stream.scrollTop <= 1 &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.altKey &&
+        !event.shiftKey &&
+        ["PageUp", "ArrowUp", "Home"].includes(event.key)
+      )
+        void this.fetchOlder();
+    });
     this.stream.onscroll = () => {
       if (this.node.hidden || !this.stream.clientHeight) return;
       const top = this.stream.scrollTop;
@@ -790,8 +844,14 @@ class Cell {
       if (gap <= 4) this.following = true;
       else if (top < this.previousTop) this.following = false;
       this.bottom.hidden = gap < 48 && this.unreadFrom === undefined;
-      if (!this.following && top < this.previousTop && top < 600 && !this.olderFailed)
+      if (
+        this.historyStatus.hidden &&
+        top < this.previousTop &&
+        top < 600 &&
+        (!this.following || top <= 1)
+      )
         void this.fetchOlder();
+      if (!this.olderRequest && (top > 600 || this.following)) this.historyStatus.hidden = true;
       this.previousTop = top;
       if (
         this.following &&
@@ -1038,6 +1098,7 @@ class Cell {
     this.slash.dispose();
     this.finder.dispose();
     this.workerDock.dispose();
+    this.cancelOlder();
     this.options.dispose();
     this.attachments.dispose();
     this.queue.dispose();
@@ -1366,7 +1427,7 @@ class Cell {
       if (this.scope !== data.scope) {
         this.fileNotice = "";
         this.expandedHistory = false;
-        this.olderFailed = false;
+        this.cancelOlder();
         this.unreadFrom = undefined;
         this.recalled = undefined;
       }
@@ -1487,66 +1548,120 @@ class Cell {
               this.input.focus({ preventScroll: true });
             },
       unreadFrom: this.unreadFrom,
-      older: this.older ? () => void this.fetchOlder() : undefined,
-      olderFailed: this.olderFailed,
+      older: !!this.older,
     });
     this.finder.update();
     this.observer.disconnect();
     this.observer.observe(this.stream);
     for (const row of Array.from(this.stream.children)) this.observer.observe(row);
   }
+  private cancelOlder() {
+    this.olderRequest?.abort();
+    this.olderRequest = undefined;
+    this.historyStatus.hidden = true;
+  }
+
+  private prependHistory(entries: Entry[]) {
+    const stream = this.stream;
+    const edge = stream.getBoundingClientRect().top;
+    const anchor = Array.from(stream.children).find(
+      (node) => !node.hasAttribute("hidden") && node.getBoundingClientRect().bottom > edge,
+    );
+    const offset = anchor?.getBoundingClientRect().top;
+    const height = stream.scrollHeight,
+      top = stream.scrollTop;
+    this.entries = [...entries, ...this.entries];
+    this.expandedHistory = true;
+    this.renderState.truncated = false;
+    if (this.unreadFrom !== undefined) this.unreadFrom += entries.length;
+    this.renderHistory();
+    if (this.following) this.end();
+    else {
+      if (anchor?.isConnected && offset !== undefined)
+        stream.scrollTop += anchor.getBoundingClientRect().top - offset;
+      else stream.scrollTop = top + stream.scrollHeight - height;
+      this.previousTop = stream.scrollTop;
+      this.bottom.hidden =
+        this.unreadFrom === undefined &&
+        stream.scrollHeight - stream.scrollTop - stream.clientHeight < 48;
+    }
+  }
+
   async fetchOlder() {
     const id = this.id,
-      token = this.older,
       scope = this.scope;
-    if (!id || !scope || !token || this.olderBusy || this.disposed || this.node.hidden || !online)
+    if (
+      !id ||
+      !scope ||
+      !this.older ||
+      this.olderRequest ||
+      this.disposed ||
+      this.node.hidden ||
+      !online ||
+      document.hidden ||
+      muted
+    )
       return;
-    this.olderBusy = true;
-    this.olderFailed = false;
-    const trigger = this.stream.querySelector<HTMLButtonElement>(".history-older");
-    if (trigger) {
-      trigger.disabled = true;
-      trigger.textContent = "이전 대화 불러오는 중…";
-    }
+    const controller = new AbortController();
+    this.olderRequest = controller;
+    const active = () =>
+      !controller.signal.aborted &&
+      !this.disposed &&
+      !this.node.hidden &&
+      !document.hidden &&
+      !muted &&
+      this.scope === scope &&
+      this.id === id;
+    this.following = false;
+    this.historyStatus.textContent = "이전 대화 불러오는 중…";
+    this.historyStatus.hidden = false;
+    let failed = false;
+    const seen = new Set<string>();
     try {
-      const result = await orca.plugin.request("grid.older", { id, token });
-      if (
-        this.disposed ||
-        scope !== this.scope ||
-        token !== this.older ||
-        result.id !== id ||
-        result.scope !== scope
-      )
-        return;
-      const ids = new Set(this.entries.map((e) => e.itemId));
-      const rows = result.entries.filter((e) => e.itemId && !ids.has(e.itemId));
-      const edge = this.stream.getBoundingClientRect().top;
-      const anchor = Array.from(this.stream.children).find(
-        (n) => !n.classList.contains("history-older") && n.getBoundingClientRect().bottom > edge,
-      );
-      const offset = anchor?.getBoundingClientRect().top;
-      const height = this.stream.scrollHeight,
-        top = this.stream.scrollTop;
-      this.older = result.older;
-      this.expandedHistory = true;
-      this.renderState.truncated = false;
-      this.entries = [...rows, ...this.entries];
-      if (this.unreadFrom !== undefined) this.unreadFrom += rows.length;
-      this.renderHistory();
-      if (this.following) this.end();
-      else if (anchor?.isConnected && offset !== undefined)
-        this.stream.scrollTop += anchor.getBoundingClientRect().top - offset;
-      else this.stream.scrollTop = top + this.stream.scrollHeight - height;
+      // Some pages consist entirely of bookkeeping or records already displayed.
+      // Skip them, but bound the work done for a single gesture.
+      while (active() && this.older && seen.size < 8) {
+        const token: string = this.older;
+        if (seen.has(token)) {
+          this.older = undefined;
+          break;
+        }
+        seen.add(token);
+        const result: OlderPage | undefined = await readWithRetry(
+          async (): Promise<OlderPage | undefined> => {
+            await requestSlot();
+            if (!active() || this.older !== token) return;
+            return orca.plugin.request("grid.older", { id, token }, { signal: controller.signal });
+          },
+        );
+        if (!active()) return;
+        if (this.older !== token) continue;
+        if (!result || result.id !== id || result.scope !== scope) return;
+        const ids = new Set(this.entries.map((entry) => entry.itemId));
+        const rows = result.entries.filter(({ itemId }) => {
+          if (!itemId || ids.has(itemId)) return false;
+          ids.add(itemId);
+          return true;
+        });
+        this.older = result.older && !seen.has(result.older) ? result.older : undefined;
+        if (rows.length || !this.older) {
+          this.prependHistory(rows);
+          break;
+        }
+        this.expandedHistory = true;
+        if (this.following) break;
+      }
     } catch {
-      if (!this.disposed && this.scope === scope && this.older === token) {
-        this.olderFailed = true;
-        this.renderHistory();
+      if (active() && this.older && seen.has(this.older)) {
+        failed = true;
+        this.historyStatus.textContent =
+          "이전 대화를 불러오지 못했어요. 위로 스크롤하면 다시 시도합니다.";
       }
     } finally {
-      this.olderBusy = false;
-      if (trigger?.isConnected) {
-        trigger.disabled = false;
-        trigger.textContent = "이전 대화 불러오기";
+      if (this.olderRequest === controller) {
+        this.olderRequest = undefined;
+        this.historyStatus.hidden = !failed;
+        if (this.stream.scrollHeight <= this.stream.clientHeight) this.following = true;
       }
     }
   }
