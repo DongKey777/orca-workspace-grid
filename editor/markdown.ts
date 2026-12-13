@@ -1,3 +1,5 @@
+import { imageReference, diagram, formula } from "./md-media";
+export { setMarkdownContext, markdownCss } from "./md-media";
 import { copyText } from "./clipboard";
 import { highlight } from "./syntax";
 import { fileHref } from "./file-links";
@@ -79,18 +81,23 @@ function prose(el: HTMLElement, text: string) {
 
 function inline(el: HTMLElement, text: string) {
   const patterns =
-    /`([^`\n]+)`|\*\*([^*\n]+)\*\*|~~([^~\n]+)~~|\[([^\]\n]{1,300})\]\(((?:[^()\n]|\([^()\n]*\)){1,4096})\)|\*([^*\n]+)\*|(\bhttps?:\/\/[^\s<>"'\x60]+)/gi;
+    /`([^`\n]+)`|\*\*([^*\n]+)\*\*|~~([^~\n]+)~~|!?\[([^\]\n]{0,300})\]\(((?:[^()\n]|\([^()\n]*\)){1,4096})\)|\*([^*\n]+)\*|(\bhttps?:\/\/[^\s<>"'\x60]+)|((?<![\\$])(?:\$\$[^$\n]+\$\$|\$(?![\s$])(?:\\.|[^$\\\n])+(?<!\s)\$(?![\d$]))|(?<!\\)\\\([^\n]+?\\\)|(?<!\\)\\\[[^\n]+?\\\])/gi;
   let cursor = 0;
   for (const match of text.matchAll(patterns)) {
     prose(el, text.slice(cursor, match.index));
-    const [raw, code, bold, strike, label, url, italic, plain] = match;
-    if (plain) {
+    const [raw, code, bold, strike, label, url, italic, plain, math] = match;
+    if (math) el.append(formula(math));
+    else if (plain) {
       const target = plain
         .replace(/[.,;!?\]}。]+$/, "")
         .replace(/\)$/, plain.includes("(") ? ")" : "");
       el.append(linkLabel(target, target), plain.slice(target.length));
-    } else if (label) {
-      el.append(linkLabel(label.replace(/^\x60([^\x60]+)\x60$/, "$1"), url));
+    } else if (url !== undefined) {
+      const name = label.replace(/^\x60([^\x60]+)\x60$/, "$1");
+      const link = linkLabel(name || url.split("/").at(-1) || "이미지", url);
+      if (raw.startsWith("!") && link instanceof HTMLButtonElement && link.dataset.fileHref)
+        imageReference(link, link.dataset.fileHref);
+      el.append(link);
     } else {
       const tag = code ? "code" : bold ? "strong" : strike ? "s" : "em";
       const child = element(tag);
@@ -105,7 +112,8 @@ function inline(el: HTMLElement, text: string) {
   prose(el, text.slice(cursor));
 }
 
-function codeBlock(text: string, language: string) {
+function codeBlock(text: string, language: string, closed: boolean) {
+  if (closed && language.toLowerCase() === "math") return formula("$$" + text + "$$", true);
   const section = element("div", "md-block");
   const bar = element("div", "md-bar");
   const copy = element("button", "", "복사");
@@ -131,6 +139,10 @@ function codeBlock(text: string, language: string) {
   bar.append(element("span", "", language || "코드"), copy);
   pre.append(code);
   section.append(bar, pre);
+  if (closed && language.toLowerCase() === "mermaid")
+    void diagram(section, bar, pre, text).catch(() => {
+      /* Keep invalid diagrams in source mode. */
+    });
   return section;
 }
 
@@ -182,9 +194,31 @@ export function markdown(el: HTMLElement, text: string) {
     if (fence) {
       const start = i;
       while (i < lines.length && !lines[i].trimStart().startsWith(fence[1])) i++;
-      el.append(codeBlock(lines.slice(start, i).join("\n"), fence[2]));
+      el.append(codeBlock(lines.slice(start, i).join("\n"), fence[2], i < lines.length));
       i++;
       continue;
+    }
+    const mathOpener = /^ {0,3}(\$\$|\\\[)/.exec(line)?.[1];
+    if (mathOpener) {
+      const closer = mathOpener === "$$" ? "$$" : "\\]";
+      let end = i - 1;
+      const stop = Math.min(lines.length, end + 150);
+      while (end < stop && !lines[end].trimEnd().endsWith(closer)) end++;
+      if (end === i - 1 && line.trim() === mathOpener) {
+        end++;
+        while (end < stop && !lines[end].trimEnd().endsWith(closer)) end++;
+      }
+      if (end < stop) {
+        const raw = lines
+          .slice(i - 1, end + 1)
+          .join("\n")
+          .trim();
+        if (!raw.slice(2, -2).includes(closer)) {
+          el.append(formula(raw, true));
+          i = end + 1;
+          continue;
+        }
+      }
     }
     const heading = line.match(/^ {0,3}(#{1,6})\s+(.+)/);
     if (heading) {
