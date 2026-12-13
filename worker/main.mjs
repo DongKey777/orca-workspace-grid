@@ -16,10 +16,17 @@ export default function activate(orca) {
   navigation = createNavigation(orca);
   navigation.register();
   live = createLive(orca);
-  const grid = createGrid(runCLI, callNative, live, runLocalOrca, async () => {
-    const context = await orca.host.call("workspace.readContext");
-    return context?.workspaceId;
-  });
+  const grid = createGrid(
+    runCLI,
+    callNative,
+    live,
+    runLocalOrca,
+    async () => {
+      const context = await orca.host.call("workspace.readContext");
+      return context?.workspaceId;
+    },
+    orca.storage,
+  );
   orca.panels.handle("grid.visible", (input, { panel }) => live.show(input, panel.id));
   orca.panels.handle("grid.welcome", (input, { panel }) => live.welcome(input, panel.id));
   for (const name of [
@@ -30,6 +37,7 @@ export default function activate(orca) {
     "preview",
     "attachmentAction",
     "send",
+    "answer",
     "wait",
     "queue",
     "upload",

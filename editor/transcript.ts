@@ -25,6 +25,7 @@ export type Entry = {
   detail?: string;
   output?: string;
   pending?: boolean;
+  receipt?: string;
   shortened?: boolean;
 };
 
@@ -290,7 +291,8 @@ function requestRow(entry: Entry) {
   );
   const body = element("div", "request-body");
   markdown(body, text);
-  if (entry.pending) body.append(element("small", "", "원본 채팅에서 응답하세요."));
+  if (entry.pending && approval) body.append(element("small", "", "원본 채팅에서 응답하세요."));
+  if (entry.receipt) body.append(element("div", "answer-receipt", entry.receipt));
   row.append(summary, body);
   return row;
 }
@@ -814,6 +816,7 @@ export const transcriptCss = `
 .transcript tr > :last-child{border-inline-end:0}
 .transcript tbody tr:last-child td{border-bottom:0}
 .transcript :is(.notice,.tool-group,.thought,.chat-request,.context-clear){color:var(--quiet)}
+.transcript .answer-receipt{font-size:12px;color:var(--quiet);padding-left:9px;border-left:2px solid var(--line);margin:5px 0;white-space:pre-wrap}
 .transcript .history-note{text-align:center;font-size:var(--secondary-size)}
 .transcript small{display:block;font-size:var(--secondary-size);color:var(--quiet);margin-top:var(--step)}
 .transcript .system-error{display:flex;align-items:flex-start;gap:calc(var(--step)*2);white-space:pre-wrap;border:1px solid var(--line);background:color-mix(in oklab,var(--orca-muted,var(--hover)) 20%,transparent);border-radius:8px;padding:calc(var(--step)*3);color:var(--danger)}

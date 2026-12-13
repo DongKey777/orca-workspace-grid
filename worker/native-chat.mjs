@@ -1,3 +1,4 @@
+import { questionReceipt } from "./questions.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { cardsFor, queueParams, fingerprint } from "./queue-model.mjs";
 import { toolImages } from "./images.mjs";
@@ -156,6 +157,7 @@ function projectItem(item, prompts, imageRef, attachments) {
       kind: b.kind,
       text,
       pending: b.resolution?.state === "pending" && prompts.has(item.itemId),
+      receipt: questionReceipt(b),
     };
   }
 }
@@ -217,7 +219,7 @@ function queueView(target, page, imageRef) {
   return { key, cards, ...(page.queuePause ? { pause: page.queuePause.reason } : {}) };
 }
 
-async function tail(call, target, limit, signal) {
+export async function tail(call, target, limit, signal) {
   const { runtimeId, sessionId } = target;
   const result = await call(
     runtimeId,
@@ -319,7 +321,16 @@ export function readSuggestion(page) {
   }
   return { id: hash([page.sessionId, page.epoch, value.id]), text };
 }
-export async function nativeHistory(call, target, id, limit, images, livePage, previews) {
+export async function nativeHistory(
+  call,
+  target,
+  id,
+  limit,
+  images,
+  livePage,
+  previews,
+  questions,
+) {
   const page = livePage ?? (await tail(call, target, limit));
   const imageRef = images.bind(target, id, page.epoch);
   const attachments = previews?.bind(target, id, page.epoch);
@@ -373,7 +384,8 @@ export async function nativeHistory(call, target, id, limit, images, livePage, p
     .filter(Boolean);
   const turn = page.latestTurn?.turn;
   const working = page.working === true;
-  const promptSuggestion = readSuggestion(livePage);
+  const question = await questions?.view(target, page);
+  const promptSuggestion = !question && readSuggestion(livePage);
   const activeTurn = turn?.state === "running" ? owner(page.latestTurn.itemId) : undefined;
   const last = entries.at(-1);
   const command = last?.kind === "tool" && last.state === "running" && last.name === "shell";
@@ -392,6 +404,7 @@ export async function nativeHistory(call, target, id, limit, images, livePage, p
     firstSequence: page.items[0]?.sequence ?? page.window?.oldest?.sequence,
     live: !!livePage,
     ...(promptSuggestion ? { promptSuggestion } : {}),
+    ...(question ? { question } : {}),
     ...(activeTurn ? { activeTurn } : {}),
     turnKey: currentTurnKey(target, page),
     entries,

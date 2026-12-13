@@ -49,6 +49,7 @@ export function mergeEvent(page, event) {
     "fence",
     "working",
     "actionablePromptIds",
+    "asyncQuestionsSkippedThrough",
     "latestTurn",
     "hostNow",
   ])

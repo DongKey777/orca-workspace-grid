@@ -1,3 +1,4 @@
+import { createQuestions, questionCss, type QuestionPrompt } from "./questions";
 import { layoutGrid, validSplits } from "./layout";
 import { element as el } from "./markdown";
 import { openFileError } from "./file-links";
@@ -49,6 +50,7 @@ style(
     menuCss +
     railCss +
     queueCss +
+    questionCss +
     imagesCss +
     fileMenuCss +
     filePaneCss +
@@ -238,6 +240,10 @@ function giveFocus(index: number) {
     c.change.focus({ preventScroll: true });
     return;
   }
+  if (c.questions.blocking()) {
+    c.questions.node.focus({ preventScroll: true });
+    return;
+  }
   if (c.input.disabled) {
     wantFocus = c;
     c.change.focus({ preventScroll: true });
@@ -407,6 +413,41 @@ class Cell {
   input = el("textarea");
   suggestion = suggestionField(this.input);
   promptSuggestion?: PromptSuggestion;
+  question?: QuestionPrompt;
+  compose = el("div", "compose");
+  questions = createQuestions(
+    () => !this.disposed && active === this.index && !this.node.hidden && !menuOpen(),
+    async (answer) => {
+      const id = this.id;
+      if (
+        !id ||
+        !valid ||
+        !online ||
+        doc.readOnly ||
+        this.stale ||
+        this.disposed ||
+        this.question?.key !== answer.key ||
+        sending.has(id)
+      )
+        throw { code: "conflict" };
+      sending.add(id);
+      this.update();
+      try {
+        const result = await orca.plugin.request("grid.answer", { id, ...answer });
+        if (result.accepted !== true) throw Error("unconfirmed");
+      } finally {
+        sending.delete(id);
+        if (!this.disposed) this.update();
+      }
+    },
+    () => {
+      if (!this.disposed) {
+        this.version = undefined;
+        this.update();
+        void this.refresh(true);
+      }
+    },
+  );
   submittedSuggestion?: string;
   head = el("div", "pane-head");
   change = button("세션 변경", "choose");
@@ -477,11 +518,15 @@ class Cell {
       "button[data-file-href],button[data-attachment-key]",
     );
     const { id, scope } = this;
-    if (!button || !id || !this.stream.contains(button)) return;
+    if (!button || !id || !(this.stream.contains(button) || this.questions.node.contains(button)))
+      return;
     event.preventDefault();
     const { fileHref: href, attachmentKey: key, attachmentName: name } = button.dataset;
     const validTarget = () =>
-      !this.disposed && this.id === id && this.scope === scope && this.stream.contains(button);
+      !this.disposed &&
+      this.id === id &&
+      this.scope === scope &&
+      (this.stream.contains(button) || this.questions.node.contains(button));
     const fail = (error: unknown) => {
       if (!validTarget()) return;
       const message = scope ? openFileError(error) : "로컬 채팅에 연결된 뒤 파일을 열 수 있어요.";
@@ -656,7 +701,10 @@ class Cell {
     };
     this.observer = new ResizeObserver(() => this.end());
     this.observer.observe(this.stream);
-    const compose = el("div", "compose");
+    this.node.addEventListener("keydown", this.questions.keydown);
+    for (const type of ["click", "auxclick", "contextmenu"] as const)
+      this.questions.node.addEventListener(type, (event) => this.openFile(event));
+    const compose = this.compose;
     const meta = el("div", "meta");
     this.note.setAttribute("role", "status");
     this.attachments = createAttachments(this.input, compose, () => {
@@ -691,7 +739,7 @@ class Cell {
       if (e.isTrusted) connectionDialog();
     };
     this.context.append(this.workspaceButton, this.streamButton);
-    this.foot.append(this.queue.node, this.note, compose, this.context);
+    this.foot.append(this.questions.node, this.queue.node, this.note, compose, this.context);
     this.node.append(this.head, this.empty, this.body, this.foot);
     this.input.rows = 1;
     this.input.maxLength = 16000;
@@ -795,6 +843,7 @@ class Cell {
       !this.disposed &&
       !this.editing &&
       !this.changingOption &&
+      this.questions.node.hidden &&
       !this.queue.editing() &&
       !this.queueView?.cards.length &&
       !this.queueView?.pause &&
@@ -844,6 +893,7 @@ class Cell {
     this.options.dispose();
     this.attachments.dispose();
     this.queue.dispose();
+    this.questions.dispose();
     this.cancelDrag();
     if (wantFocus === this) wantFocus = undefined;
     this.disposed = true;
@@ -903,7 +953,13 @@ class Cell {
     this.remove.hidden = board.slots.length === 1 && !this.id;
     this.empty.hidden = !!s;
     this.body.hidden = this.foot.hidden = !s;
-    this.input.disabled = !s || doc.readOnly || !this.loaded || !!(id && sending.has(id));
+    const blocked = !s || doc.readOnly || !this.loaded || !!(id && sending.has(id));
+    this.questions.update(
+      this.question,
+      !blocked && online && valid && !this.stale && !!this.scope,
+    );
+    this.compose.hidden = this.questions.blocking();
+    this.input.disabled = blocked || this.questions.blocking();
     this.reply.setDisabled(this.input.disabled);
     this.where.hidden = !!this.settings;
     this.state.hidden = !!this.settings && !this.stale;
@@ -1136,6 +1192,7 @@ class Cell {
       this.entries = data.entries;
       this.live = !!data.live;
       this.promptSuggestion = data.promptSuggestion;
+      this.question = data.question;
       this.turnKey = data.turnKey;
       this.observedState = data.state;
       this.queueOffline = !data.queue;

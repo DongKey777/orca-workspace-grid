@@ -1,3 +1,4 @@
+import type { QuestionPrompt, Answer } from "./questions";
 import type { Entry } from "./transcript";
 import type { SideFile } from "./side-file";
 import type { FileInfo, FileDestination } from "./file-menu";
@@ -29,6 +30,7 @@ export type History =
       activeTurn?: string;
       live?: boolean;
       promptSuggestion?: PromptSuggestion;
+      question?: QuestionPrompt;
       scope?: string;
       older?: string;
       truncated: boolean;
@@ -49,6 +51,16 @@ declare module "orca" {
         | { id: string; action: "get" }
         | { id: string; action: "set"; key: "model" | "effort"; value: string; version: string };
       output: SessionOptions;
+    };
+    "grid.answer": {
+      input: {
+        id: string;
+        key: string;
+        nonce: string;
+        action: "answer" | "skip";
+        answers?: Answer[];
+      };
+      output: { accepted: true };
     };
     "grid.reveal": { input: { id: string; key: string }; output: { opened: true } };
     "grid.saveFile": {

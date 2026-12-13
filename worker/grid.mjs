@@ -1,6 +1,8 @@
+import { createQuestions } from "./questions.mjs";
 import {
   localTargets,
   nativeHistory,
+  tail,
   queueActions,
   stopTurn,
   liveContext,
@@ -153,6 +155,7 @@ function project(entry) {
     if (entry.output) body.output = label(entry.output, 12000);
     if (entry.detail?.length > 6000 || entry.output?.length > 12000) body.shortened = true;
   } else if (["message", "error", "approval", "question"].includes(kind)) {
+    if (kind === "question" && entry.receipt) body.receipt = label(entry.receipt, 16000);
     if (kind === "message") body.role = label(entry.role, 48);
     if (kind === "approval" || kind === "question") body.pending = entry.pending === true;
     body.text = label(entry.text, 100000);
@@ -167,7 +170,9 @@ function history(id, result, limit) {
   if (!Array.isArray(result.entries)) throw failure("action_failed");
   const entries = [];
   let available =
-    MAX_RESPONSE - (result.queue ? Buffer.byteLength(JSON.stringify(result.queue)) : 0);
+    MAX_RESPONSE -
+    (result.queue ? Buffer.byteLength(JSON.stringify(result.queue)) : 0) -
+    (result.question ? Buffer.byteLength(JSON.stringify(result.question)) : 0);
   let truncated = Boolean(result.limited) || result.entries.length > limit;
   for (const raw of result.entries.slice(-limit).reverse()) {
     const entry = project(raw);
@@ -189,6 +194,7 @@ function history(id, result, limit) {
     ...(result.state ? { state: label(result.state, 32) } : {}),
     entries: entries.reverse(),
     ...(result.queue ? { queue: result.queue } : {}),
+    ...(result.scope && result.question ? { question: result.question } : {}),
     ...(result.startedAt ? { startedAt: result.startedAt } : {}),
     ...(result.activity ? { activity: result.activity } : {}),
     ...(result.turnKey ? { turnKey: result.turnKey } : {}),
@@ -210,7 +216,7 @@ function history(id, result, limit) {
   return { ...page, version, edge };
 }
 
-export function createGrid(run, native, live, cli, gridWorkspace) {
+export function createGrid(run, native, live, cli, gridWorkspace, storage) {
   const call = pool(run);
   const reads = new Map();
   const sends = new Map();
@@ -262,6 +268,12 @@ export function createGrid(run, native, live, cli, gridWorkspace) {
     return cached?.targets.get(id);
   };
   const options = createOptions(native, targetFor);
+  const questions = createQuestions(native, targetFor, tail, storage);
+  async function answer(input, signal, caller) {
+    validate(input, ["id", "key", "nonce", "action", "answers"]);
+    check(signal);
+    return questions.answer(input, signal, caller);
+  }
   const previews = createPreviews(native, targetFor);
   const pages = createOlder(native, targetFor);
   const checkLive = liveContext(native);
@@ -356,6 +368,7 @@ export function createGrid(run, native, live, cli, gridWorkspace) {
     previews.grant(caller, data, earlier);
     if (earlier)
       return { id: data.id, entries: data.entries, scope: data.scope, ...(older ? { older } : {}) };
+    questions.grant(caller, data);
     return data.version === ifVersion
       ? { id: data.id, version: data.version, unchanged: true }
       : { ...data, ...(older ? { older } : {}) };
@@ -383,7 +396,7 @@ export function createGrid(run, native, live, cli, gridWorkspace) {
     if (livePage) {
       const data = history(
         id,
-        await nativeHistory(native, target, id, limit, images, livePage, previews),
+        await nativeHistory(native, target, id, limit, images, livePage, previews, questions),
         limit,
       );
       check(signal);
@@ -394,7 +407,9 @@ export function createGrid(run, native, live, cli, gridWorkspace) {
       const fallback = () => call(["read", "orca_session_id:" + id, "--limit", String(limit)]);
       const result = (
         target && native
-          ? nativeHistory(native, target, id, limit, images, undefined, previews).catch(fallback)
+          ? nativeHistory(native, target, id, limit, images, undefined, previews, questions).catch(
+              fallback,
+            )
           : fallback()
       )
         .then((data) => history(id, data, limit))
@@ -508,6 +523,7 @@ export function createGrid(run, native, live, cli, gridWorkspace) {
     image,
     upload: uploads.upload,
     sendFiles: uploads.send,
+    answer,
     stream,
     options,
     older,

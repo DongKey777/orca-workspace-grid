@@ -13,6 +13,8 @@ const methods = new Set([
   "session.tabs.activate",
   "agentSession.cancel",
   "agentSession.send",
+  "agentSession.respondToQuestion",
+  "agentSession.skipAsyncQuestions",
   "agentSessionAttachment.uploadStart",
   "agentSessionAttachment.uploadAppend",
   "agentSessionAttachment.uploadCommit",

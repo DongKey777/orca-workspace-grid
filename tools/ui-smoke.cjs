@@ -38,7 +38,10 @@ function mockOrca({ saved, remembered }) {
       onDidChange: disposable,
     },
     plugin: {
-      on: disposable,
+      on(event, handler) {
+        if (event === "grid.changed") test.changed = handler;
+        return disposable();
+      },
       async request(method, a) {
         switch (method) {
           case "grid.visible":
@@ -136,6 +139,146 @@ function mockOrca({ saved, remembered }) {
       },
     },
   };
+}
+
+async function interactiveQuestions(page) {
+  const id = "example-chat-2";
+  await page.evaluate((id) => {
+    const state = window.testGrid;
+    state.answers = [];
+    const request = orca.plugin.request;
+    orca.plugin.request = async (method, a) => {
+      if (method === "grid.answer") {
+        state.answers.push(a);
+        if (state.holdAnswer) {
+          state.holdAnswer = false;
+          await new Promise((resolve) => {
+            state.releaseAnswer = resolve;
+          });
+        }
+        if (a.key === state.prompt?.key) state.prompt = undefined;
+        return { accepted: true };
+      }
+      const result = await request(method, a);
+      if (method === "grid.read" && a.id === id)
+        return { ...result, question: state.prompt, version: state.prompt?.key ?? "empty" };
+      return result;
+    };
+  }, id);
+  const panel = page.locator('[data-slot="1"]');
+  const card = panel.locator("[data-native-chat-question-card]");
+  const compose = panel.locator(".compose textarea");
+  const field = card.locator("[data-native-chat-answer-field]");
+  const choices = card.locator(".ask-choice");
+  const option = (label) => ({ label });
+  const share = {
+    title: "공유 범위",
+    options: ["전체", "팀만", "보류"].map(option),
+    multi: false,
+    allowText: true,
+  };
+  const show = async (key, questions, kind = "async") => {
+    await page.evaluate(
+      ({ id, prompt }) => {
+        testGrid.prompt = prompt;
+        testGrid.changed({ ids: [id] });
+      },
+      { id, prompt: { key, kind, questions } },
+    );
+    await card.filter({ hasText: questions[0].title }).waitFor();
+    assert.equal(await page.locator(".ask-card:visible").count(), 1);
+  };
+  const answers = () =>
+    page.evaluate(() =>
+      testGrid.answers.map(({ id, key, action, answers }) => ({
+        id,
+        key,
+        action,
+        ...(answers ? { answers } : {}),
+      })),
+    );
+  const answered = async (key, values) => {
+    await card.waitFor({ state: "hidden" });
+    assert.deepEqual((await answers()).at(-1), { id, key, action: "answer", answers: values });
+    assert.equal(await compose.inputValue(), "초안 유지");
+  };
+
+  await compose.fill("초안 유지");
+  await show("one", [share]);
+  await choices.first().evaluate((n) => n.click());
+  assert.equal(await choices.first().getAttribute("aria-pressed"), "false");
+  await page.evaluate(() => {
+    testGrid.holdAnswer = true;
+  });
+  await choices.nth(1).click();
+  await page.waitForFunction(() => !!testGrid.releaseAnswer);
+  assert.ok(await choices.nth(1).isDisabled());
+  await page.keyboard.press("Enter");
+  await page.evaluate(() => testGrid.releaseAnswer());
+  await answered("one", [{ selected: [1] }]);
+  assert.equal((await answers()).length, 1);
+  console.log(
+    "PASS interactive choices, synthetic click refusal, pending submit lock and scoped chat draft",
+  );
+
+  await show("group", [
+    share,
+    { ...share, title: "문서 형식", options: ["Markdown (Recommended)", "PDF"].map(option) },
+  ]);
+  await choices.nth(2).click();
+  await card.getByText("문서 형식").waitFor();
+  await card.getByText("추천", { exact: true }).waitFor();
+  await card.getByRole("button", { name: "이전 질문" }).click();
+  assert.equal(await choices.nth(2).getAttribute("aria-pressed"), "true");
+  await card.press("ArrowRight");
+  await card.press("1");
+  await answered("group", [{ selected: [2] }, { selected: [0] }]);
+
+  await show("text", [{ ...share, title: "문서 제목", options: [] }]);
+  await field.fill("한글 답변");
+  await field.dispatchEvent("compositionstart");
+  await field.press("Enter");
+  assert.equal((await answers()).length, 2);
+  await field.dispatchEvent("compositionend");
+  await field.fill("한글 답변");
+  await field.press("Enter");
+  await answered("text", [{ selected: [], other: "한글 답변" }]);
+  console.log(
+    "PASS multi-step answer, keyboard choice, recommendation label and IME-safe free text",
+  );
+
+  await show(
+    "blocking",
+    [{ ...share, title: "여러 항목 선택", multi: true, allowText: false }],
+    "blocking",
+  );
+  assert.ok(await compose.isHidden());
+  assert.ok(await field.isHidden());
+  await choices.first().click();
+  await choices.nth(2).click();
+  await card.getByRole("button", { name: "제출" }).click();
+  await answered("blocking", [{ selected: [0, 2] }]);
+  await compose.waitFor();
+  await show("old", [share]);
+  await page.evaluate(() => {
+    testGrid.holdAnswer = true;
+    testGrid.releaseAnswer = null;
+  });
+  await choices.first().click();
+  await page.waitForFunction(() => !!testGrid.releaseAnswer);
+  await show("replacement", [{ ...share, title: "다음 질문" }]);
+  await page.evaluate(() => testGrid.releaseAnswer());
+  await card.getByRole("button", { name: "건너뛰기" }).click();
+  await card.waitFor({ state: "hidden" });
+  const sent = await answers();
+  assert.equal(sent.length, 6);
+  assert.deepEqual(sent.slice(-2), [
+    { id, key: "old", action: "answer", answers: [{ selected: [0] }] },
+    { id, key: "replacement", action: "skip" },
+  ]);
+  assert.equal(await compose.inputValue(), "초안 유지");
+  assert.deepEqual(await page.evaluate(() => testGrid.sends), []);
+  console.log("PASS blocking multi-select, late reply isolation and skip without chat sends");
 }
 
 async function editableFiles(page) {
@@ -462,6 +605,7 @@ async function run() {
     await mount({ "grid.layout.v2.default": saved });
     assert.equal(await start.isVisible(), false);
     await input.waitFor();
+    await interactiveQuestions(page);
     await editableFiles(page);
     await mount({}, true);
     assert.equal(await start.isVisible(), false);
