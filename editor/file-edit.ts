@@ -3,11 +3,16 @@ import { newId } from "./sync";
 import { base64 } from "./upload";
 
 export type WorkspaceSource = Extract<FileSource, { href: string }>;
-export type Snapshot = { text: string; revision: string };
+export type Snapshot = { text: string; revision: string; contentHash?: string };
+
+function savedText(text: string, { revision, contentHash }: Partial<Snapshot>): Snapshot {
+  if (!revision) throw Error("missing receipt");
+  return { text, revision, ...(contentHash ? { contentHash } : {}) };
+}
 
 export function snapshot(file: SideFile): Snapshot | undefined {
   return file.kind === "text" && file.revision
-    ? { text: file.text.replace(/\r\n/g, "\n"), revision: file.revision }
+    ? savedText(file.text.replace(/\r\n/g, "\n"), file)
     : undefined;
 }
 
@@ -30,7 +35,7 @@ export async function writeText(source: WorkspaceSource, revision: string, text:
       content: base64(chunk.buffer),
     });
     if (response.received !== offset + chunk.length) throw Error("invalid receipt");
-    if (response.received === bytes.length && response.revision) return response.revision;
+    if (response.received === bytes.length) return savedText(text, response);
   }
   throw Error("missing receipt");
 }
@@ -50,64 +55,120 @@ function saveError(reason: unknown) {
   }
 }
 
-// A receipt advances the baseline for the exact snapshot sent. Typing during
-// the request always belongs to the next save.
+// The base records the last confirmed disk text, normalized for editing.
+// Only save() updates the requested snapshot. Later keystrokes stay in text.
 export class WorkingCopy {
   text: string;
   error = "";
   conflict?: Snapshot;
   pending?: Promise<boolean>;
+  private requested?: string;
+
   constructor(
-    readonly source: WorkspaceSource,
+    public source: WorkspaceSource,
     readonly path: string,
     public base: Snapshot,
     readonly notify: () => void,
+    private readonly io = { write: writeText, read: loadSideFile },
   ) {
     this.text = base.text;
   }
+
   get dirty() {
     return this.text !== this.base.text;
   }
-  update(text: string) {
-    const before = this.dirty;
-    this.text = text;
-    if (before !== this.dirty) this.notify();
+
+  get canSave() {
+    return !this.conflict && this.text !== (this.requested ?? this.base.text);
   }
+
+  update(text: string) {
+    if (this.text === text) return;
+    this.text = text;
+    this.notify();
+  }
+
+  restore(text: string, sameOriginal: boolean) {
+    if (this.pending || this.dirty || text === this.base.text) return;
+    if (!sameOriginal) this.conflict = this.base;
+    this.update(text);
+  }
+
+  // The caller checks that the new grant belongs to this physical file.
+  // Adopt its source and revision together, never during a save.
+  observeDisk(fresh: Snapshot, source = this.source) {
+    if (this.pending) return "busy";
+    if (!this.dirty && fresh.text !== this.text) return "reload";
+    this.source = source;
+    if (fresh.text === this.text) {
+      const changed = this.dirty || this.conflict || this.error;
+      this.base = fresh;
+      this.conflict = undefined;
+      this.error = "";
+      if (changed) this.notify();
+      return "unchanged";
+    }
+    if (!this.conflict && fresh.text === this.base.text) {
+      this.base = fresh;
+      return "unchanged";
+    }
+    const changed = this.conflict?.revision !== fresh.revision;
+    this.conflict = fresh;
+    if (changed) this.notify();
+    return "conflict";
+  }
+
   save(overwrite = false): Promise<boolean> {
-    if (this.pending) return this.pending;
+    if (this.pending) {
+      if (this.canSave && !overwrite) {
+        this.requested = this.text;
+        this.notify();
+      }
+      return this.pending;
+    }
     if (!this.dirty && !overwrite) return Promise.resolve(true);
     if (this.conflict && !overwrite) return Promise.resolve(false);
-    const sent = this.text;
     const revision = overwrite ? this.conflict?.revision : this.base.revision;
     if (!revision) return Promise.resolve(false);
     this.error = "";
-    this.pending = writeText(this.source, revision, sent)
-      .then((next) => {
-        this.base = { text: sent, revision: next };
-        this.conflict = undefined;
-        return !this.dirty;
-      })
-      .catch(async (err) => {
-        this.error = saveError(err);
-        if ((err as { code?: string })?.code === "conflict") {
-          this.conflict = undefined;
-          const disk = await loadSideFile(this.source).catch(() => undefined);
-          const fresh = disk && disk.path === this.path && snapshot(disk);
-          if (fresh && fresh.text === sent) {
-            this.base = fresh;
-            this.error = "";
-            return !this.dirty;
-          }
-          if (fresh) this.conflict = fresh;
-        }
-        return false;
-      })
-      .finally(() => {
-        this.pending = undefined;
-        this.notify();
-      });
+    const sent = this.text;
+    this.requested = sent;
+    this.pending = Promise.resolve().then(() => this.drain(sent, revision));
     this.notify();
     return this.pending;
+  }
+
+  private async drain(sent: string, revision: string): Promise<boolean> {
+    try {
+      for (;;) {
+        this.base = await this.io.write(this.source, revision, sent);
+        this.conflict = undefined;
+        if (this.requested === undefined || this.requested === sent) return !this.dirty;
+        sent = this.requested;
+        revision = this.base.revision;
+        this.notify();
+      }
+    } catch (err) {
+      // An ambiguous result must not write any queued snapshot. Read back
+      // conflicts so a save whose receipt was lost can still be recognized.
+      this.error = saveError(err);
+      if ((err as { code?: string })?.code === "conflict") {
+        this.conflict = undefined;
+        const disk = await this.io.read(this.source).catch(() => undefined);
+        const fresh = disk && disk.path === this.path && snapshot(disk);
+        if (fresh && fresh.text === sent) {
+          this.base = fresh;
+          this.error = "";
+          return !this.dirty;
+        }
+        if (fresh) this.conflict = fresh;
+      }
+      return false;
+    } finally {
+      this.pending = undefined;
+      this.requested = undefined;
+      this.notify();
+    }
   }
 }
 

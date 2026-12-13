@@ -1,11 +1,12 @@
 import { element as el } from "./markdown";
 import { imageStrip, type ImageRef } from "./images";
 import { button, icon } from "./view";
+import { shouldAttachText, TEXT_LIMIT } from "./composer-input";
 
 export type Attachment =
   | { kind: "stored"; index: number; name: string }
   | { kind: "existing"; index: number; ref: ImageRef }
-  | { kind: "new"; file: File };
+  | { kind: "new"; file: File; pastedText?: true };
 
 const MiB = 1024 * 1024;
 const inlineTypes = new Map([
@@ -73,7 +74,10 @@ export function createAttachments(
     return signal.aborted || attach.disabled || input.disabled || input.readOnly;
   }
 
+  const limit = dropZone.classList.contains("queue-compose") ? Infinity : TEXT_LIMIT;
   function report(text = "") {
+    if (input.value.length > limit)
+      text += (text ? " " : "") + "메시지가 16,000자를 넘어요. 줄이거나 파일로 첨부하세요.";
     warning.textContent = text;
     warning.hidden = !text;
     tiles.hidden = !selection.length;
@@ -163,16 +167,26 @@ export function createAttachments(
     });
   }
 
-  function add(files: File[]) {
-    if (unavailable() || !files.length) return;
-    const next: Attachment[] = selection.concat(files.map((file) => ({ kind: "new", file })));
+  function add(files: File[], pastedText?: File): boolean {
+    if (unavailable() || !files.length) return false;
+    const next: Attachment[] = selection.concat(
+      files.map((file) => ({
+        kind: "new",
+        file,
+        ...(file === pastedText ? { pastedText: true as const } : {}),
+      })),
+    );
     const error = attachmentError(next, !!options.imagesOnly);
-    if (error) return report(error);
+    if (error) {
+      report(error);
+      return false;
+    }
     selection = next;
     draw();
     tiles.scrollTop = tiles.scrollHeight;
     input.focus({ preventScroll: true });
     onChange();
+    return true;
   }
 
   function cancelPicker() {
@@ -201,23 +215,83 @@ export function createAttachments(
     field.click();
   };
 
+  let serial = 0;
+  function stageText(event: Event, text: string, files: File[] = []) {
+    if (!text || event.defaultPrevented || !event.cancelable || input.readOnly || input.disabled)
+      return false;
+    const retained = input.value.length - (input.selectionEnd - input.selectionStart);
+    if (!shouldAttachText(text, retained, limit)) return false;
+    event.preventDefault();
+    event.stopPropagation();
+    // A paste adds a local file without uploading or replacing the current draft.
+    const name = "붙여넣은 텍스트" + (serial ? " " + (serial + 1) : "") + ".txt";
+    const file = new File([text], name, { type: "text/plain;charset=utf-8" });
+    if (add([...files, file], file)) {
+      serial++;
+      return true;
+    }
+    // Even a disabled attachment control must not lose the tail of the text.
+    // Keep selected draft text too when the expected file could not be staged.
+    const at = input.selectionEnd;
+    input.setRangeText(text, at, at, "end");
+    input.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText" }));
+    report(
+      files.length
+        ? "파일을 첨부할 수 없어 텍스트만 입력창에 넣었어요."
+        : "파일을 첨부할 수 없어 입력창에 원문을 넣었어요.",
+    );
+    return true;
+  }
+
   input.addEventListener(
     "paste",
     (event) => {
-      const files = Array.from(event.clipboardData?.files ?? []);
-      if (!files.length) return;
+      const data = event.clipboardData;
+      if (!data || event.defaultPrevented) return;
+      const files = Array.from(data.files);
+      if (stageText(event, data.getData("text/plain"), files) || !files.length) return;
       event.preventDefault();
       event.stopPropagation();
       add(files);
     },
     { signal },
   );
+  input.addEventListener(
+    "beforeinput",
+    (event) => {
+      if (
+        event.isComposing ||
+        !event.data ||
+        event.data.length <= 1 ||
+        !["insertText", "insertFromPaste", "insertFromDrop", "insertReplacementText"].includes(
+          event.inputType,
+        )
+      )
+        return;
+      stageText(event, event.data);
+    },
+    { signal },
+  );
+  input.addEventListener("input", () => report(), { signal });
 
   const drag = (event: DragEvent) => {
-    if (!event.dataTransfer?.types.includes("Files")) return;
+    const data = event.dataTransfer;
+    if (!data) return;
+    if (!data.types.includes("Files")) {
+      if (
+        data.types.includes("text/plain") &&
+        !input.disabled &&
+        !input.readOnly &&
+        event.target !== input
+      ) {
+        event.preventDefault();
+        data.dropEffect = "copy";
+      }
+      return;
+    }
     event.preventDefault();
     event.stopPropagation();
-    event.dataTransfer.dropEffect = unavailable() ? "none" : "copy";
+    data.dropEffect = unavailable() ? "none" : "copy";
     dropZone.classList.toggle("attachment-drag", !unavailable());
   };
   const leave = () => dropZone.classList.remove("attachment-drag");
@@ -235,7 +309,26 @@ export function createAttachments(
     (event) => {
       leave();
       const data = event.dataTransfer;
-      if (!data?.types.includes("Files")) return;
+      if (!data || event.defaultPrevented) return;
+      if (!data.types.includes("Files")) {
+        const text = data.getData("text/plain");
+        if (
+          stageText(event, text) ||
+          !text ||
+          input.disabled ||
+          input.readOnly ||
+          event.target === input
+        )
+          return;
+        event.preventDefault();
+        event.stopPropagation();
+        input.focus({ preventScroll: true });
+        input.setRangeText(text, input.selectionStart, input.selectionEnd, "end");
+        input.dispatchEvent(
+          new InputEvent("input", { bubbles: true, inputType: "insertFromDrop" }),
+        );
+        return;
+      }
       event.preventDefault();
       event.stopPropagation();
       if (unavailable()) return;

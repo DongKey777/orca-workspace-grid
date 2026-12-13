@@ -4,11 +4,12 @@ import { element as el, webLink } from "./markdown";
 import { documentLink, loadSideFile } from "./side-file";
 import type { WorkingCopy, WorkspaceSource } from "./file-edit";
 
-export type EditorMode = "source" | "rich" | "changes";
+export type EditorMode = "source" | "rich" | "changes" | "git";
 type Position = { line?: number; column?: number };
 export type Surface = {
   node: HTMLElement;
   mode: EditorMode;
+  notice?: string;
   focus: () => void;
   stopUndoGroup?: () => void;
   jump?: (position: Position) => void;
@@ -41,7 +42,23 @@ export function updateTypography(t: Typography) {
 
 const dark = () => document.documentElement.classList.contains("dark");
 let themeInitialized = false;
-async function codeSurface(copy: WorkingCopy, name: string, changes: boolean): Promise<Surface> {
+async function codeSurface(
+  copy: WorkingCopy,
+  name: string,
+  mode: Exclude<EditorMode, "rich">,
+): Promise<Surface> {
+  let baseline = copy.conflict?.text ?? copy.base.text;
+  let notice: string | undefined;
+  if (mode === "git") {
+    const source = await orca.plugin.request("grid.openFile", {
+      ...copy.source,
+      destination: "head",
+    });
+    if (!("head" in source) || source.head === "unavailable") throw Error("git_unavailable");
+    baseline = source.text;
+    if (source.head === "untracked") notice = "HEAD에 없는 새 파일입니다.";
+    else if (baseline === copy.text) notice = "마지막 커밋과 내용이 같습니다.";
+  }
   const { editor, languages } = await import("./monaco-local.mjs");
   if (!themeInitialized) {
     const apply = () => {
@@ -93,25 +110,33 @@ async function codeSurface(copy: WorkingCopy, name: string, changes: boolean): P
     scrollbar: { verticalScrollbarSize: 9, horizontalScrollbarSize: 9 },
     fixedOverflowWidgets: true,
     quickSuggestions: false,
+    occurrencesHighlight: "off",
     unicodeHighlight: { nonBasicASCII: false },
   };
   const value = editor.createModel(copy.text, language);
-  if (changes) {
-    const original = editor.createModel(copy.conflict?.text ?? copy.base.text, language);
+  if (mode === "changes" || mode === "git") {
+    const original = editor.createModel(baseline, language);
     const diff = editor.createDiffEditor(node, {
       ...options,
-      readOnly: true,
+      readOnly: mode !== "git",
       renderSideBySide: false,
       originalEditable: false,
       renderOverviewRuler: false,
       enableSplitViewResizing: false,
     });
     diff.setModel({ original, modified: value });
+    const change =
+      mode === "git"
+        ? value.onDidChangeContent(() => copy.update(value.getValue(editor.EndOfLinePreference.LF)))
+        : undefined;
     return {
       node,
-      mode: "changes",
-      focus: () => diff.focus(),
+      mode,
+      notice,
+      focus: () => diff.getModifiedEditor().focus(),
+      stopUndoGroup: () => diff.getModifiedEditor().pushUndoStop(),
       dispose() {
+        change?.dispose();
         diff.dispose();
         original.dispose();
         value.dispose();
@@ -242,6 +267,12 @@ export async function fileEditor(
   if (mode === "rich") {
     const rich = await richSurface(copy, relative, follow).catch(() => null);
     if (rich) return rich;
+    const raw = await codeSurface(copy, relative.split("/").at(-1)!, "source");
+    raw.notice =
+      copy.text.length > 128 * 1024
+        ? "긴 문서라 소스 편집기로 열었어요."
+        : "원래 Markdown 서식을 그대로 유지하기 위해 소스로 열었어요.";
+    return raw;
   }
-  return codeSurface(copy, relative.split("/").at(-1)!, mode === "changes");
+  return codeSurface(copy, relative.split("/").at(-1)!, mode);
 }
