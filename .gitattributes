@@ -1,0 +1,10 @@
+* text=auto eol=lf
+*.png binary
+*.woff2 binary
+worker/stream-runtime.mjs -text linguist-generated=true
+worker/stream-text.mjs -text linguist-generated=true
+vendor/** -text linguist-vendored=true
+editor/monaco-local.mjs -text -whitespace linguist-generated=true
+editor/monaco-assets.mjs -text -whitespace linguist-generated=true
+editor/monaco-local.d.mts -text -whitespace linguist-generated=true
+editor/rich-local.mjs -text -whitespace linguist-generated=true
