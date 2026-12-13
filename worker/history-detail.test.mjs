@@ -235,6 +235,7 @@ test("Grid grants complete tool payloads for published truncated rows and keeps 
     async (_, method) => (method === "agentSession.item" ? { item } : { ok: true, page }),
   );
   const result = await grid.read({ id }, undefined, user);
+  assert.deepEqual(result, JSON.parse(JSON.stringify(result)));
   assert.equal(result.entries.length, 3);
   assert.equal(result.entries[0].shortened, true);
   assert.equal(result.entries[1].agentLabel, "점검");
@@ -247,4 +248,31 @@ test("Grid grants complete tool payloads for published truncated rows and keeps 
     user,
   );
   assert.equal(JSON.parse(detail.content).output.length, 12001);
+});
+
+test("child rows without roster or tool status survive the Orca JSON boundary", () => {
+  const anonymous = agentRow({ ...row, agentId: "not-announced" }, new Map());
+  assert.equal(anonymous.kind, "subagent");
+  assert.equal(anonymous.output, "안녕하세요");
+  assert.ok(!Object.hasOwn(anonymous, "agentState"));
+  for (const member of [
+    { type: "subagent", id: "agent", label: "검토" },
+    { type: "subagent", id: "agent", label: "검토", state: "unknown" },
+  ]) {
+    const body = {
+      kind: "message",
+      role: "assistant",
+      blocks: [member, { type: "tool-call", name: "Read", callId: "pending" }],
+    };
+    const roster = rosterFor({ items: [{ body }] });
+    const parent = { kind: "message", role: "assistant", text: "진행 중" };
+    historyItem(parent, { ...row, body }, roster);
+    const child = agentRow({ ...row, agentId: member.id }, roster);
+    assert.equal(child.agentLabel, "검토");
+    assert.equal(parent.embeddedCalls[0].name, "Read");
+    assert.ok(!Object.hasOwn(parent.roster[0], "state"));
+    assert.ok(!Object.hasOwn(parent.embeddedCalls[0], "state"));
+    const visible = { entries: [anonymous, parent, child] };
+    assert.deepEqual(visible, JSON.parse(JSON.stringify(visible)));
+  }
 });

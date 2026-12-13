@@ -16,10 +16,12 @@ function fail(code = "not_permitted") {
 
 function childInfo(value) {
   if (!validId(value?.id)) return;
+  // Orca rejects the entire panel reply if an optional property is explicitly undefined.
+  const status = state(value.state);
   return {
     key: hash(value.id),
     label: string(value.label, 120),
-    state: state(value.state),
+    ...(status ? { state: status } : {}),
     ...(value.agentType ? { type: string(value.agentType, 80) } : {}),
     ...(Number.isSafeInteger(value.tokens) && value.tokens >= 0 ? { tokens: value.tokens } : {}),
     ...(value.lastMessage ? { result: string(value.lastMessage, 3000) } : {}),
@@ -127,7 +129,7 @@ export function embeddedRows(item) {
     kind: "tool",
     name: calls.length === 1 ? calls[0].name : "도구 " + calls.length + "개",
     ...describeTools(calls),
-    state: calls[0].state,
+    ...(calls[0].state ? { state: calls[0].state } : {}),
   };
 }
 
@@ -156,7 +158,7 @@ export function agentRow(item, roster) {
     recallable: false,
     agentKey: key,
     agentLabel: child?.label || "하위 에이전트 " + key.slice(0, 5),
-    agentState: child?.state,
+    ...(child?.state ? { agentState: child.state } : {}),
     role: string(body.role, 24) || "system",
     state: string(body.state, 32),
     name: string(body.name, 200) || (body.kind === "diff" ? "Diff" : ""),
@@ -186,7 +188,7 @@ export function historyItem(entry, item, roster) {
       entry.embeddedCalls = calls.slice(0, 12).map((call) => ({
         kind: "tool",
         name: call.name,
-        state: call.state,
+        ...(call.state ? { state: call.state } : {}),
         detail: string(call.detail, 6000),
         output: string(call.output, 12000),
       }));
