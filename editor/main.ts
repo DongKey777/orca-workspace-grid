@@ -1,6 +1,10 @@
+import { createSlash, slashCss } from "./slash";
+import { createFind, findCss } from "./find";
+import { restoreChat, backUpChat, flushChat } from "./chat-recovery";
+import { visualEdge, recallItems, TEXT_LIMIT } from "./composer-input";
 import { createQuestions, questionCss, type QuestionPrompt } from "./questions";
 import { layoutGrid, validSplits } from "./layout";
-import { element as el } from "./markdown";
+import { element as el, markdownCss } from "./markdown";
 import { openFileError } from "./file-links";
 import { fileMenu, fileMenuCss, loadFilePreference, type FileDestination } from "./file-menu";
 import { previewStyles } from "./attachment-preview";
@@ -41,7 +45,7 @@ import { picker, pickerCss } from "./picker";
 import { createRail, railCss } from "./rail";
 import { appearance, openLayout, menuCss } from "./menu";
 import { neighbor, dragTitle, firstNew } from "./interaction";
-import { createReply, parseReply, replyCss } from "./reply";
+import { createReply, replyCss } from "./reply";
 import { createDraftStore, hasDraft, sendRoute, type Draft } from "./drafts";
 
 setImageLoader(loadChatImage);
@@ -51,6 +55,9 @@ style(
     railCss +
     queueCss +
     questionCss +
+    slashCss +
+    findCss +
+    markdownCss +
     imagesCss +
     fileMenuCss +
     filePaneCss +
@@ -76,11 +83,29 @@ const frame = el("div", "grid-frame");
 const railButton = button("그리드 세션 목록 열기", "icon grid-toggle", "grid");
 const compact = matchMedia("(max-width: 759px)");
 const railKey = "grid.rail.open.v1";
-const rail = createRail((s) => {
-  if (!writeable() || !lookup.has(s.id)) return;
-  if (compact.matches) showRail(false);
-  select(active, s);
-}, closeRail);
+let partial = false;
+const rail = createRail(
+  (s) => {
+    if (!writeable() || !lookup.has(s.id)) return;
+    if (compact.matches) showRail(false);
+    select(active, s);
+  },
+  closeRail,
+  async (id) => {
+    const cell = cells[active];
+    for (const ms of [0, 240, 620, 1000]) {
+      if (ms) await new Promise((r) => setTimeout(r, ms));
+      await poll(true);
+      if (!id || cell !== cells[active] || !writeable()) return;
+      const session = lookup.get(id);
+      if (session) {
+        if (compact.matches) showRail(false);
+        select(active, session);
+        return;
+      }
+    }
+  },
+);
 rail.node.id = "grid-sessions";
 rail.node.hidden = true;
 railButton.title = "그리드 세션 목록 열기 (⌃⌥B)";
@@ -123,6 +148,9 @@ let menuClose: (() => void) | undefined;
 const focusKey = () => storageKey + ".focus";
 const menuOpen = () =>
   !!document.querySelector(".layout-menu,.picker,.session-options,.file-menu,dialog[open]");
+function filesPaneFocused() {
+  return !!document.activeElement?.closest(".file-pane");
+}
 function rememberFocus() {
   if (valid && !doc.readOnly && storageKey)
     void orca.storage.set(focusKey(), active).catch(() => {});
@@ -139,9 +167,9 @@ let cells: Cell[] = [];
 const draftFor = createDraftStore();
 const sending = new Set<string>();
 const ids = () => board.slots;
-const writeable = () => valid && !doc.readOnly && !sending.size;
+const writeable = () => valid && !doc.readOnly;
 function updateRail() {
-  if (!rail.node.hidden) rail.update(sessions, ids(), active, writeable());
+  rail.update(sessions, ids(), active, writeable(), partial, sending);
 }
 function closeRail() {
   showRail(false);
@@ -276,6 +304,7 @@ function choose(index: number, anchor: HTMLElement) {
       if (gen === revision && writeable()) select(index, s);
     },
     anchor,
+    partial,
   );
 }
 function fillRecent() {
@@ -293,6 +322,12 @@ function fillRecent() {
 }
 function setSlots(slots: Slot[], index: number, splits = board.splits) {
   if (!writeable()) return;
+  if ([...sending].some((id) => board.slots.includes(id) && !slots.includes(id))) {
+    operationError = "전송 중인 칸은 전송이 끝나면 닫을 수 있어요.";
+    announce();
+    position();
+    return;
+  }
   if (cells.some((c) => c.queue.editing() && !slots.includes(c.id))) {
     operationError = "편집 중인 대기 메시지를 저장하거나 취소한 뒤 칸을 바꾸세요.";
     announce();
@@ -309,6 +344,9 @@ function setSlots(slots: Slot[], index: number, splits = board.splits) {
 }
 function close(index: number) {
   if (!writeable()) return;
+  const id = board.slots[index];
+  if (id && sending.has(id)) return;
+  if (id && !cells[index].queue.editing()) rail.remember(id);
   zoomed = false;
   const slots = board.slots.slice();
   slots.splice(index, 1);
@@ -385,6 +423,21 @@ document.addEventListener("keydown", (e) => {
     toggleZoom(active);
     return;
   }
+  if (
+    e.isTrusted &&
+    e.metaKey &&
+    e.shiftKey &&
+    !e.altKey &&
+    !e.ctrlKey &&
+    e.code === "KeyT" &&
+    !e.repeat &&
+    writeable() &&
+    !filesPaneFocused()
+  ) {
+    e.preventDefault();
+    void rail.reopen();
+    return;
+  }
   if (!e.ctrlKey || !e.altKey || e.metaKey || e.shiftKey) return;
   if (e.code.startsWith("Arrow")) giveFocus(neighbor(active, cells.length, e.code));
   else if (e.code === "KeyB") {
@@ -447,6 +500,17 @@ class Cell {
         void this.refresh(true);
       }
     },
+    () => this.id,
+  );
+  slash = createSlash(
+    this.input,
+    () => this.openOriginal(),
+    () => this.options.openModel(),
+    () => {
+      this.optionsRead = 0;
+      void this.refresh(true);
+    },
+    () => this.settings,
   );
   submittedSuggestion?: string;
   head = el("div", "pane-head");
@@ -594,6 +658,30 @@ class Cell {
   empty = el("div", "empty");
   body = el("div", "body");
   stream = el("div", "transcript");
+  finder = createFind(
+    this.stream,
+    () => ({
+      id: this.id,
+      scope: this.scope,
+      entries: this.entries,
+      older: !!this.older,
+      active: active === this.index && !this.node.hidden,
+    }),
+    () => {
+      this.following = false;
+    },
+  );
+  restoring = false;
+  backupWarning = "";
+  backup(owner = this.draft) {
+    if (this.restoring || !valid || doc.readOnly) return;
+    backUpChat(owner, (message) => {
+      if (!this.disposed && owner === this.draft && this.backupWarning !== message) {
+        this.backupWarning = message;
+        this.update();
+      }
+    });
+  }
   bottom = button("최신 메시지", "latest", "down");
   foot = el("div", "foot");
   queueView?: QueueView;
@@ -609,6 +697,7 @@ class Cell {
     () => {
       if (!this.id || this.disposed) return;
       this.draft.reply = this.reply.snapshot() ?? undefined;
+      this.backup();
     },
   );
   queue = createQueue(
@@ -661,13 +750,13 @@ class Cell {
     this.layout.onclick = () => layoutMenu(this);
     this.layout.setAttribute("aria-haspopup", "dialog");
     this.layout.title = "분할 및 배치 (⌃⌥L)";
-    this.head.append(this.change, this.zoom, this.layout, this.remove);
+    this.head.append(this.change, this.finder.button, this.zoom, this.layout, this.remove);
     const inner = el("div", "empty-inner");
     this.recentButton.onclick = fillRecent;
     inner.append(this.pick, this.recentButton);
     this.empty.append(inner);
 
-    this.body.append(this.stream, this.bottom);
+    this.body.append(this.finder.bar, this.stream, this.bottom);
     this.stream.tabIndex = 0;
     for (const type of ["click", "auxclick", "contextmenu"] as const)
       this.stream.addEventListener(type, (event) => this.openFile(event));
@@ -710,6 +799,7 @@ class Cell {
     this.attachments = createAttachments(this.input, compose, () => {
       if (!this.id) return;
       this.draft.files = this.attachments.items();
+      this.backup();
       if (!this.draft.uncertain) this.draft.note = undefined;
       this.update();
       this.end();
@@ -742,32 +832,73 @@ class Cell {
     this.foot.append(this.questions.node, this.queue.node, this.note, compose, this.context);
     this.node.append(this.head, this.empty, this.body, this.foot);
     this.input.rows = 1;
-    this.input.maxLength = 16000;
-    this.input.addEventListener("compositionstart", () => {
-      this.editing = true;
-      this.suggestion.update();
-    });
-    this.input.addEventListener("compositionend", () => {
-      this.editing = false;
-      this.refreshSuggestion();
-      if (this.stale) void this.refresh(true);
-    });
     const remember = () => {
       if (this.loaded) this.draft.position = [this.input.selectionStart, this.input.selectionEnd];
     };
-    this.input.onblur = remember;
-    this.input.onselect = remember;
-    this.input.oninput = () => {
+    const syncInput = () => {
       this.recalled = undefined;
       remember();
       if (this.id) {
         this.draft.text = this.input.value;
         if (!this.draft.uncertain) this.draft.note = undefined;
+        this.backup();
         this.update();
         this.grow();
       }
     };
+    this.input.addEventListener("compositionstart", () => {
+      this.editing = true;
+      this.suggestion.update();
+    });
+    const finishComposition = () => {
+      if (!this.editing) return;
+      this.editing = false;
+      syncInput();
+      if (this.stale) void this.refresh(true);
+    };
+    this.input.addEventListener("compositionend", finishComposition);
+    this.input.onblur = () => {
+      finishComposition();
+      remember();
+      void flushChat(this.draft);
+    };
+    this.input.onselect = remember;
+    this.input.oninput = syncInput;
     this.input.onkeydown = (e) => {
+      if (this.slash.keydown(e)) return;
+      if (
+        e.isTrusted &&
+        !this.editing &&
+        !e.isComposing &&
+        e.keyCode !== 229 &&
+        !e.altKey &&
+        !menuOpen()
+      ) {
+        if (
+          e.key === "Escape" &&
+          this.turnKey &&
+          !this.reply.active() &&
+          !zoomed &&
+          !e.metaKey &&
+          !e.ctrlKey &&
+          !e.shiftKey
+        ) {
+          e.preventDefault();
+          e.stopPropagation();
+          if (!e.repeat) void this.interrupt(true);
+          return;
+        }
+        if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+          e.preventDefault();
+          e.stopPropagation();
+          if (!e.repeat) {
+            if (e.shiftKey || (!this.input.value.trim() && !this.attachments.items().length))
+              void this.steerHead();
+            else void this.submit(true);
+          }
+          return;
+        }
+      }
       if (!this.editing && !menuOpen() && this.suggestion.keydown(e)) return;
       if (
         !this.editing &&
@@ -779,22 +910,10 @@ class Cell {
         !e.ctrlKey &&
         !this.attachments.items().length &&
         (e.key === "ArrowUp" || e.key === "ArrowDown") &&
-        (this.recalled || (!this.input.value && e.key === "ArrowUp"))
+        (this.recalled || (!this.input.value && e.key === "ArrowUp")) &&
+        visualEdge(this.input, e.key === "ArrowUp" ? "start" : "end")
       ) {
-        const items =
-          this.recalled?.items ??
-          this.entries
-            .filter(
-              (row) =>
-                row.role === "user" &&
-                row.text?.trim() &&
-                !row.images?.length &&
-                !row.shortened &&
-                row.text.length <= 16000,
-            )
-            .map((row) => parseReply(row.text!)?.rest ?? row.text!)
-            .filter((text) => text.trim())
-            .reverse();
+        const items = this.recalled?.items ?? recallItems(this.entries);
         if (items.length) {
           e.preventDefault();
           const index = Math.min(
@@ -802,6 +921,7 @@ class Cell {
             (this.recalled?.index ?? -1) + (e.key === "ArrowUp" ? 1 : -1),
           );
           this.input.value = items[index] ?? "";
+          this.input.setSelectionRange(this.input.value.length, this.input.value.length);
           this.input.dispatchEvent(new InputEvent("input"));
           if (index >= 0) this.recalled = { items, index };
           return;
@@ -878,18 +998,24 @@ class Cell {
     this.rememberDraft();
     if (hasDraft(this.draft) && !hasDraft(next) && !next.note)
       next.note = "대화가 바뀌어 이전 초안을 분리했어요.";
+    this.restoring = true;
+    this.backupWarning = "";
     this.draft = next;
     this.input.value = next.text;
     if (next.position) this.input.setSelectionRange(...next.position);
     this.attachments.reset(next.files);
     if (next.reply) this.reply.set(next.reply.author, next.reply.text);
     else this.reply.clear();
+    this.restoring = false;
     this.following = next.scroll?.following ?? true;
     this.previousTop = next.scroll?.top ?? 0;
     this.grow();
   }
   dispose() {
     this.rememberDraft();
+    void flushChat(this.draft);
+    this.slash.dispose();
+    this.finder.dispose();
     this.options.dispose();
     this.attachments.dispose();
     this.queue.dispose();
@@ -949,7 +1075,11 @@ class Cell {
       this.send.setAttribute("aria-label", working ? "대기열에 추가" : "메시지 전송");
       this.send.replaceChildren(icon("send"));
     }
-    this.change.disabled = this.remove.disabled = this.pick.disabled = !writeable();
+    this.finder.button.hidden = !s;
+    this.change.disabled =
+      this.remove.disabled =
+      this.pick.disabled =
+        !writeable() || !!(id && sending.has(id));
     this.remove.hidden = board.slots.length === 1 && !this.id;
     this.empty.hidden = !!s;
     this.body.hidden = this.foot.hidden = !s;
@@ -974,6 +1104,7 @@ class Cell {
       this.input.disabled || !this.queueView?.key || !!this.stale || !online,
     );
     this.send.disabled =
+      this.input.value.length > TEXT_LIMIT ||
       this.changingOption ||
       this.input.disabled ||
       !online ||
@@ -994,6 +1125,7 @@ class Cell {
     const warning =
       this.stale ||
       (this.draft.uncertain && this.draft.note) ||
+      this.backupWarning ||
       this.fileNotice ||
       this.draft.note ||
       (this.queueOffline && this.draft.scope
@@ -1010,6 +1142,7 @@ class Cell {
       const acknowledge = button("기록 확인함", "ack");
       acknowledge.onclick = () => {
         this.draft.uncertain = false;
+        this.backup();
         this.draft.note = undefined;
         this.update();
       };
@@ -1111,17 +1244,19 @@ class Cell {
       this.loaded &&
       stamp === this.stamp &&
       age <
-        (this.queueView?.pause && this.queueView.cards.length
-          ? 350
-          : this.live
-            ? 5000
-            : s.state === "working" ||
-                this.observedState === "working" ||
-                this.queueView?.cards.length
-              ? 440
-              : this.queueOffline
-                ? 5000
-                : 12500)
+        (this.question?.pending
+          ? 800
+          : this.queueView?.pause && this.queueView.cards.length
+            ? 350
+            : this.live
+              ? 5000
+              : s.state === "working" ||
+                  this.observedState === "working" ||
+                  this.queueView?.cards.length
+                ? 440
+                : this.queueOffline
+                  ? 5000
+                  : 12500)
     )
       return;
     if (!force && this.stale && age < 6500) return;
@@ -1149,6 +1284,13 @@ class Cell {
       }
       const nextDraft = draftFor(id, data.scope);
       const first = !this.loaded || this.draft !== nextDraft;
+      if (first && data.scope && data.draftKey && !doc.readOnly) {
+        await restoreChat(nextDraft, JSON.stringify([storageKey, id, data.draftKey]));
+        if (this.disposed || revision !== this.queueRevision || !lookup.has(id)) {
+          this.again = true;
+          return;
+        }
+      }
       if (this.scope !== data.scope) {
         this.fileNotice = "";
         this.expandedHistory = false;
@@ -1163,6 +1305,7 @@ class Cell {
         this.restoreDraft(nextDraft);
       }
       this.scope = data.scope;
+      if (data.scope) void filesPane.resume(id, data.scope);
       if (this.expandedHistory && data.entries.length) {
         const firstId = data.entries[0].itemId;
         const overlap = firstId ? this.entries.findIndex((row) => row.itemId === firstId) : -1;
@@ -1181,8 +1324,10 @@ class Cell {
       const offset = anchor?.getBoundingClientRect().top;
 
       const away = !this.following || document.hidden || this.node.hidden || active !== this.index;
-      if (away && !first && this.unreadFrom === undefined) {
-        this.unreadFrom = firstNew(this.entries, data.entries);
+      if (away && !first) {
+        const before = this.unreadFrom;
+        this.unreadFrom = firstNew(this.entries, data.entries, before);
+        if (before !== undefined && this.unreadFrom === undefined) this.clearUnread();
         if (this.unreadFrom !== undefined) {
           this.node.dataset.unread = "true";
           this.bottom.classList.add("has-unread");
@@ -1248,6 +1393,7 @@ class Cell {
   renderHistory() {
     renderTranscript(this.stream, this.entries, {
       ...this.renderState,
+      context: this.id && this.scope ? { id: this.id, scope: this.scope } : undefined,
       onReply:
         doc.readOnly || !this.queueView?.key || !this.scope
           ? undefined
@@ -1268,6 +1414,7 @@ class Cell {
       older: this.older ? () => void this.fetchOlder() : undefined,
       olderFailed: this.olderFailed,
     });
+    this.finder.update();
     this.observer.disconnect();
     this.observer.observe(this.stream);
     for (const row of Array.from(this.stream.children)) this.observer.observe(row);
@@ -1384,13 +1531,38 @@ class Cell {
       }
     }
   }
-  async interrupt() {
+  steering = false;
+  async steerHead() {
+    const head = this.queueView?.cards[0];
+    if (
+      !head?.sendable ||
+      head.status ||
+      this.queueView?.pause ||
+      this.queue.editing() ||
+      this.steering ||
+      this.input.disabled ||
+      this.queue.node.querySelector("[aria-busy=true]")
+    )
+      return;
+    this.steering = true;
+    try {
+      await this.queueAction("send", head, newId());
+    } catch (e) {
+      if (!this.disposed) {
+        this.draft.note = describeError(e);
+        this.update();
+      }
+    } finally {
+      this.steering = false;
+    }
+  }
+  async interrupt(shortcut = false) {
     const id = this.id,
       turnKey = this.turnKey;
     if (
       !id ||
       !turnKey ||
-      this.stop.hidden ||
+      (!shortcut && this.stop.hidden) ||
       this.stop.disabled ||
       doc.readOnly ||
       this.disposed ||
@@ -1412,7 +1584,8 @@ class Cell {
       }
     }
   }
-  async submit() {
+  async submit(steer = false) {
+    if (this.slash.busy()) return;
     const id = this.id;
     const owner = this.draft;
     const draft = this.input.value;
@@ -1432,6 +1605,40 @@ class Cell {
       owner.uncertain
     )
       return;
+    if (draft.trimStart().startsWith("/")) {
+      const canRun = () =>
+        !this.disposed &&
+        this.id === id &&
+        owner === this.draft &&
+        key === this.queueView?.key &&
+        this.input.value === draft &&
+        online &&
+        valid &&
+        !doc.readOnly &&
+        !sending.has(id);
+      const command = await this.slash.submit({
+        id,
+        key,
+        text: draft,
+        attached: !!(files.length || owner.reply),
+        canRun,
+      });
+      if (command) {
+        if (command.accepted && owner === this.draft && this.input.value === draft) {
+          this.input.value = "";
+          this.input.dispatchEvent(new Event("input"));
+        }
+        if (command.note && owner === this.draft) owner.note = command.note;
+        if (!this.disposed) this.update();
+        return;
+      }
+      if (!canRun()) return;
+    }
+    if (steer && !key) {
+      owner.note = "이 채팅에서 즉시 전달하려면 로컬 연결이 필요해요.";
+      this.update();
+      return;
+    }
     const text = this.reply.value(draft);
     const suggestionAtSend = this.promptSuggestion?.id;
     if (text.length > 16000) {
@@ -1469,7 +1676,7 @@ class Cell {
           dispatched = true;
           return orca.plugin.request(
             "grid.sendFiles",
-            { id, text, nonce, attachments: parts, key },
+            { id, text, nonce, attachments: parts, key, ...(steer ? { steer: true } : {}) },
             { timeoutMs: 32000 },
           );
         }
@@ -1488,6 +1695,7 @@ class Cell {
       owner.reply = undefined;
       owner.note = undefined;
       owner.position = undefined;
+      this.backup(owner);
       if (owner !== this.draft || this.disposed) return;
       this.submittedSuggestion = suggestionAtSend;
       if (this.promptSuggestion?.id === suggestionAtSend) this.promptSuggestion = undefined;
@@ -1495,7 +1703,12 @@ class Cell {
       this.recalled = undefined;
       if (files.length) this.attachments.reset([]);
       if (this.input.value === draft) this.input.value = "";
-      const receipt = response.delivery === "admitted_queued" ? "대기열에 추가했어요." : "전송됨";
+      const receipt =
+        response.delivery === "admitted_queued"
+          ? steer
+            ? "전달 요청됨"
+            : "대기열에 추가했어요."
+          : "전송됨";
       owner.note = receipt;
       if (response.requestId) void this.followTurn(id, response.requestId);
       this.clearUnread();
@@ -1513,6 +1726,7 @@ class Cell {
         owner.note = describeError(e);
       else {
         owner.uncertain = true;
+        this.backup(owner);
         owner.note = "전송 여부가 불확실해요. 기록을 확인한 후 다시 보내세요. ";
       }
     } finally {
@@ -1666,6 +1880,7 @@ async function load(text: string) {
     return;
   }
   valid = true;
+  if (!doc.readOnly) void filesPane.restore(storageKey);
   draw();
   if (!seed.slots.some(Boolean)) {
     sharedLayout = followLayout(
@@ -1695,6 +1910,7 @@ function poll(force = false): Promise<void> {
       const data = await orca.plugin.request("grid.list", force ? { fresh: true } : {}, {
         timeoutMs: 16000,
       });
+      partial = !!data.partial;
       sessions = data.sessions;
       lookup = new Map(sessions.map((x) => [x.id, x]));
       online = true;
@@ -1755,7 +1971,13 @@ async function tick() {
           : 1850,
     );
 }
+async function flushDrafts() {
+  await Promise.allSettled([filesPane.flush(), ...cells.map((c) => flushChat(c.draft))]);
+}
+const draftFlush = orca.on?.("editor.flush", flushDrafts);
+window.addEventListener("blur", () => void flushDrafts());
 document.addEventListener("visibilitychange", () => {
+  if (document.hidden) void flushDrafts();
   reportVisible();
   if (!document.hidden) {
     sharedLayout?.refresh();
@@ -1766,6 +1988,8 @@ window.addEventListener("focus", () => sharedLayout?.refresh());
 window.addEventListener(
   "pagehide",
   () => {
+    void flushDrafts();
+    draftFlush?.dispose();
     muted = true;
     sharedLayout?.dispose();
     reportVisible();

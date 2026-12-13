@@ -8,8 +8,16 @@ import { failure } from "./grid.mjs";
 const methods = new Set([
   "pairing.listDevices",
   "agentSession.history",
+  "agentSession.item",
+  "agentSession.find",
+  "agentSession.createSupport",
+  "agentSession.create",
+  "agentSession.rename",
+  "agentSession.conversationCommand",
+  "agentSession.threadGoal",
   "agentSession.options",
   "agentSession.setOption",
+  "session.tabs.list",
   "session.tabs.activate",
   "agentSession.cancel",
   "agentSession.send",
@@ -114,7 +122,12 @@ export async function callNative(runtimeId, method, params, signal) {
     const socket = createConnection(target.endpoint);
     let buffer = "",
       bytes = 0;
-    const timeout = setTimeout(() => stop("timeout"), 7000);
+    const timeout = setTimeout(
+      () => stop("timeout"),
+      ["agentSession.conversationCommand", "agentSession.threadGoal"].includes(method)
+        ? 90000
+        : 7000,
+    );
     const cancel = () => stop("cancelled");
     const stop = (code, result) => {
       clearTimeout(timeout);

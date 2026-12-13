@@ -6,7 +6,8 @@ const { join } = require("node:path");
 const { chromium } = require("playwright");
 const { build } = require("esbuild");
 
-function mockOrca({ saved, remembered }) {
+function mockOrca({ saved, remembered, backups }) {
+  const batches = new Map();
   const sessions = ["First", "Second", "Third"].map((title, i) => ({
     id: "example-chat-" + i,
     title,
@@ -24,6 +25,8 @@ function mockOrca({ saved, remembered }) {
     sends: [],
     files: [],
     previews: [],
+    backups,
+    stops: [],
   });
   const disposable = () => ({ dispose() {} });
   const doc = { value: "", readOnly: false, onReplace: disposable, dispose() {} };
@@ -44,6 +47,45 @@ function mockOrca({ saved, remembered }) {
       },
       async request(method, a) {
         switch (method) {
+          case "grid.backup": {
+            // In-memory host facade only. Never persist draft text to layout storage.
+            if (a.action === "list")
+              return {
+                identities: Object.values(test.backups)
+                  .filter((v) => v.kind === a.kind && v.content !== undefined)
+                  .map((v) => v.identity),
+              };
+            const key = JSON.stringify([a.kind, a.identity]);
+            const prev = test.backups[key] ?? { revision: "initial" };
+            if (a.action === "read") return { ...prev, persistent: true };
+            if (a.revision !== prev.revision)
+              throw Object.assign(Error("conflict"), { code: "conflict" });
+            const revision = prev.revision + "1";
+            if (a.action === "clear") {
+              test.backups[key] = { revision };
+              return { revision, persistent: true };
+            }
+            if (a.action !== "write") throw Error("Unexpected backup operation");
+            const batch = batches.get(a.nonce) ?? "";
+            if (a.offset !== batch.length) throw Error("Out of sequence");
+            const bytes = batch + atob(a.content);
+            if (bytes.length < a.size) {
+              batches.set(a.nonce, bytes);
+              return { received: bytes.length };
+            }
+            batches.delete(a.nonce);
+            test.backups[key] = {
+              revision,
+              content: btoa(bytes),
+              metadata: a.metadata,
+              kind: a.kind,
+              identity: a.identity,
+            };
+            return { revision, persistent: true, received: bytes.length };
+          }
+          case "grid.stop":
+            test.stops.push(a);
+            return { stopped: true };
           case "grid.visible":
             return {};
           case "grid.list":
@@ -67,8 +109,10 @@ function mockOrca({ saved, remembered }) {
             return {
               id: a.id,
               version: "1",
-              state: "done",
+              state: test.working ? "working" : "done",
+              turnKey: test.working ? "mock-turn" : undefined,
               scope: a.id,
+              draftKey: a.id + "-draft",
               queue: { key: "a".repeat(64), cards: [] },
               entries: [
                 {
@@ -128,7 +172,12 @@ function mockOrca({ saved, remembered }) {
             return undefined;
           case "grid.sendFiles":
           case "grid.send":
-            test.sends.push({ method, id: a.id, text: a.text });
+            test.sends.push({
+              method,
+              id: a.id,
+              text: a.text,
+              ...(a.steer ? { steer: true } : {}),
+            });
             await new Promise((resolve) => {
               test.finish = resolve;
             });
@@ -279,6 +328,17 @@ async function interactiveQuestions(page) {
   assert.equal(await compose.inputValue(), "초안 유지");
   assert.deepEqual(await page.evaluate(() => testGrid.sends), []);
   console.log("PASS blocking multi-select, late reply isolation and skip without chat sends");
+  await show("typed", [share]);
+  const buttonRect = await choices.first().boundingBox(),
+    fieldRect = await field.boundingBox();
+  await page.mouse.click(buttonRect.x + 10, buttonRect.y + 10);
+  await page.mouse.click(fieldRect.x + 10, fieldRect.y + 10);
+  await page.waitForTimeout(280);
+  assert.equal((await answers()).length, sent.length);
+  await field.fill("직접 답변");
+  await field.press("Enter");
+  await answered("typed", [{ selected: [], other: "직접 답변" }]);
+  console.log("PASS choosing the text field cancels a single-choice pending submit");
 }
 
 async function editableFiles(page) {
@@ -347,6 +407,13 @@ async function editableFiles(page) {
   assert.equal(await rich.locator("h1").textContent(), "검토 Demo");
   assert.equal(await disk(readme), original);
   assert.equal(await pane.locator(".file-tab").count(), 2);
+  const anotherChat = page.locator('[data-slot="0"] [data-file-href="file:///project/README.md"]');
+  await anotherChat.click({ modifiers: ["Meta"] });
+  await rich.waitFor();
+  assert.equal(await pane.locator(".file-tab").count(), 2);
+  assert.equal(await rich.locator("h1").textContent(), "검토 Demo");
+  await open(readme);
+  await rich.waitFor();
   await page.keyboard.press("Meta+s");
   await saved.waitFor();
   assert.equal(await disk(readme), original.replace("Demo", "검토 Demo"));
@@ -375,6 +442,25 @@ async function editableFiles(page) {
   console.log("PASS Monaco undo, Ctrl+S and edits made during a pending save");
 
   await open(code);
+  await page.evaluate(() => {
+    testGrid.resumeSave = null;
+    testGrid.holdSave = true;
+  });
+  await page.keyboard.insertText("/*첫*/");
+  await page.keyboard.press("Meta+s");
+  await page.waitForFunction(() => !!testGrid.resumeSave);
+  await page.keyboard.insertText("/*다음*/");
+  await page.keyboard.press("Meta+s");
+  await page.evaluate(() => testGrid.resumeSave());
+  await saved.waitFor();
+  const writes = await page.evaluate(() => testGrid.savedFiles.slice(-2));
+  assert.equal(writes[0].text.includes("/*첫*/"), true);
+  assert.equal(writes[0].text.includes("/*다음*/"), false);
+  assert.equal(writes[1].text.includes("/*첫*//*다음*/"), true);
+  assert.equal(await disk(code), writes[1].text);
+  console.log("PASS repeated Cmd+S serializes a second snapshot after the active save");
+
+  await open(code);
   await page.keyboard.insertText("/*셋*/");
   await dirty.waitFor();
   await page.evaluate((key) => {
@@ -393,7 +479,7 @@ async function editableFiles(page) {
   await page.locator('.file-confirm [data-action="discard"]').click();
   await pane.waitFor({ state: "hidden" });
   assert.equal(await disk(code), "const external = 2;\n");
-  assert.equal(await page.evaluate(() => testGrid.savedFiles.length), 3);
+  assert.equal(await page.evaluate(() => testGrid.savedFiles.length), 5);
   assert.deepEqual(await page.evaluate(() => testGrid.sends), []);
   console.log("PASS conflict comparison and cancel/discard preserve the external version");
 }
@@ -426,9 +512,9 @@ async function run() {
     const at = (selector) => page.locator(selector);
     const start = at(".stream-welcome[open]");
     const input = at('[data-slot="0"] .compose textarea');
-    const mount = async (saved = {}, remembered = false) => {
+    const mount = async (saved = {}, remembered = false, backups = {}) => {
       await page.goto("data:text/html,<!doctype html><html lang=ko><body></body></html>");
-      await page.evaluate(mockOrca, { saved, remembered });
+      await page.evaluate(mockOrca, { saved, remembered, backups });
       await page.evaluate(async (source) => {
         const url = URL.createObjectURL(new Blob([source], { type: "text/javascript" }));
         try {
@@ -607,6 +693,52 @@ async function run() {
     await input.waitFor();
     await interactiveQuestions(page);
     await editableFiles(page);
+    await page.evaluate(() => {
+      testGrid.working = true;
+      testGrid.changed({ ids: ["example-chat-0"] });
+    });
+    await at('[data-slot="0"] .stop').waitFor();
+    await input.fill("작업 중 초안");
+    await input.press("Escape");
+    await page.waitForFunction(() => testGrid.stops.length === 1);
+    assert.equal(await input.inputValue(), "작업 중 초안");
+    await input.press("Meta+Enter");
+    await page.waitForFunction(() => !!testGrid.finish);
+    assert.deepEqual(await page.evaluate(() => testGrid.sends), [
+      { id: "example-chat-0", text: "작업 중 초안", method: "grid.sendFiles", steer: true },
+    ]);
+    assert.ok(await at('[data-slot="0"] .close').isDisabled());
+    assert.ok(await at('[data-slot="1"] .choose').isEnabled());
+    assert.ok(await at('[data-slot="1"] .close').isEnabled());
+    await page.evaluate(() => testGrid.finish());
+    await page.waitForFunction(
+      () => !document.querySelector('[data-slot="0"] .compose textarea').value,
+    );
+    await input.fill("보존할 본문");
+    await page.keyboard.insertText("가".repeat(39999) + "끝");
+    await at('[data-slot="0"] .attachment-item').waitFor();
+    assert.equal(await input.inputValue(), "보존할 본문");
+    assert.equal(await page.evaluate(() => testGrid.sends.length), 1);
+    console.log(
+      "PASS Escape preserves draft, Cmd+Enter steers, other panes free, long text staged",
+    );
+    await page.waitForFunction(() =>
+      Object.values(testGrid.backups).some((v) => v.kind === "chat" && v.content?.length > 120000),
+    );
+    const backups = await page.evaluate(() => testGrid.backups);
+    const large = Object.values(backups).find(
+      (v) => v.kind === "chat" && v.content.length > 120000,
+    );
+    assert.deepEqual(JSON.parse(Buffer.from(large.content, "base64").toString("utf8")).pasted, [
+      "가".repeat(39999) + "끝",
+    ]);
+    await mount({ "grid.layout.v2.default": saved }, false, backups);
+    await at('[data-slot="0"] .attachment-item').waitFor();
+    assert.equal(await input.inputValue(), "보존할 본문");
+    assert.equal(await at('[data-slot="1"] .compose textarea').inputValue(), "초안 유지");
+    assert.equal(await at('[data-slot="2"] .compose textarea').inputValue(), "");
+    assert.deepEqual(await page.evaluate(() => testGrid.sends), []);
+    console.log("PASS chat drafts and 40,000 Korean characters restored to the correct panes");
     await mount({}, true);
     assert.equal(await start.isVisible(), false);
     await at(".layout-trigger").first().click();

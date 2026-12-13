@@ -272,3 +272,19 @@ test("completion checks accept only a receipt issued here for this exact session
   await assert.rejects(grid.wait(input), { code: "not_permitted" });
   assert.deepEqual(calls, ["list", "send", "wait"]);
 });
+
+test("distinguish identical workspace labels across projects without leaking routes; report an incomplete listing", async () => {
+  const g = createGrid(() => ({
+    truncated: true,
+    agents: [
+      { ...row(a, 31), repo: "app", worktreeId: "repoA::/private/checkout-a" },
+      { ...row(b, 21), repo: "app", worktreeId: "repoB::/private/checkout-b" },
+    ],
+  }));
+  const data = await g.list();
+  assert.equal(data.partial, true);
+  const [left, right] = data.sessions;
+  assert.notEqual(left.projectId, right.projectId);
+  assert.notEqual(left.disambiguator, right.disambiguator);
+  assert.doesNotMatch(JSON.stringify(data), /private|repoA|checkout-/);
+});

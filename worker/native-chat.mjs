@@ -1,3 +1,5 @@
+import { transcriptItems } from "./steer.mjs";
+import { agentRow, historyItem, rosterFor, embeddedRows } from "./history-detail.mjs";
 import { questionReceipt } from "./questions.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { cardsFor, queueParams, fingerprint } from "./queue-model.mjs";
@@ -86,8 +88,8 @@ function toolFile(body) {
     return { changed: changedFiles([file]) };
 }
 
-function projectItem(item, prompts, imageRef, attachments) {
-  if (item.agentId != null) return;
+function projectItem(item, prompts, imageRef, attachments, roster) {
+  if (item.agentId != null) return agentRow(item, roster);
   const b = item.body;
   if (b.kind === "message") {
     if (!["user", "assistant", "system", "reasoning"].includes(b.role)) return;
@@ -111,6 +113,7 @@ function projectItem(item, prompts, imageRef, attachments) {
         ...(body.files?.length ? { files: body.files } : {}),
       };
     }
+    return embeddedRows(item);
   }
   if (b.kind === "diff") {
     const paths = Array.isArray(b.paths) && b.paths.length ? b.paths : [b.path];
@@ -144,7 +147,13 @@ function projectItem(item, prompts, imageRef, attachments) {
       output: b.output?.head,
     };
   }
-  if (b.kind === "status" && typeof b.text === "string" && b.text.trim())
+  if (
+    b.kind === "status" &&
+    !b.turnLifecycle &&
+    !["history-catch-up", "poisoned-session"].includes(b.presentation) &&
+    typeof b.text === "string" &&
+    b.text.trim()
+  )
     return b.tone === "error"
       ? { kind: "error", text: b.text }
       : { kind: "message", role: "system", text: b.text };
@@ -331,7 +340,7 @@ export async function nativeHistory(
   previews,
   questions,
 ) {
-  const page = livePage ?? (await tail(call, target, limit));
+  const page = livePage ?? (await tail(call, target, questions ? 200 : limit));
   const imageRef = images.bind(target, id, page.epoch);
   const attachments = previews?.bind(target, id, page.epoch);
   const prompts = new Set(page.actionablePromptIds);
@@ -365,9 +374,18 @@ export async function nativeHistory(
       outcome,
     });
   }
-  const entries = page.items
+  const roster = rosterFor(page);
+  const entries = transcriptItems(page)
     .map((item) => {
-      const entry = projectItem(item, prompts, imageRef, attachments);
+      const entry = projectItem(item, prompts, imageRef, attachments, roster);
+      if (entry) {
+        historyItem(entry, item, roster);
+        if (item.steering) {
+          entry.steering = true;
+          entry.recallable = false;
+        }
+        if (item.body.from || item.body.asker || item.body.automationRun) entry.recallable = false;
+      }
       if (entry && item.itemId) entry.itemId = item.itemId;
       if (entry && item.turnScope)
         entry.turn = item.turnScope.kind === "turn" ? owner(item.turnScope.turnItemId) : null;
@@ -400,6 +418,9 @@ export async function nativeHistory(
     kind: "chat",
     orcaSessionId: id,
     scope: chatScope(target, page.epoch),
+    ...(page.epoch
+      ? { draftKey: hash(["draft-v1", target.sessionId, target.worktreeId, page.epoch]) }
+      : {}),
     epoch: page.epoch,
     firstSequence: page.items[0]?.sequence ?? page.window?.oldest?.sequence,
     live: !!livePage,

@@ -1,3 +1,4 @@
+import { createBackup } from "./backup.mjs";
 import { createGrid } from "./grid.mjs";
 import { callNative } from "./local.mjs";
 import { runCLI, runLocalOrca } from "./cli.mjs";
@@ -13,6 +14,7 @@ export function deactivate() {
 }
 
 export default function activate(orca) {
+  createBackup(orca).register();
   navigation = createNavigation(orca);
   navigation.register();
   live = createLive(orca);
@@ -26,6 +28,7 @@ export default function activate(orca) {
       return context?.workspaceId;
     },
     orca.storage,
+    async (workspaceId) => orca.host.call("workspace.open", { workspaceId }),
   );
   orca.panels.handle("grid.visible", (input, { panel }) => live.show(input, panel.id));
   orca.panels.handle("grid.welcome", (input, { panel }) => live.welcome(input, panel.id));
@@ -38,6 +41,10 @@ export default function activate(orca) {
     "attachmentAction",
     "send",
     "answer",
+    "slash",
+    "historyDetail",
+    "find",
+    "sessionAction",
     "wait",
     "queue",
     "upload",

@@ -12,6 +12,9 @@ export type Session = {
   title: string;
   workspace: string;
   project?: string;
+  projectId?: string;
+  workspaceId?: string;
+  disambiguator?: string;
   agent: string;
   state: string;
   updatedAt: number;
@@ -32,6 +35,7 @@ export type History =
       promptSuggestion?: PromptSuggestion;
       question?: QuestionPrompt;
       scope?: string;
+      draftKey?: string;
       older?: string;
       truncated: boolean;
     }
@@ -49,7 +53,13 @@ declare module "orca" {
     "grid.options": {
       input:
         | { id: string; action: "get" }
-        | { id: string; action: "set"; key: "model" | "effort"; value: string; version: string };
+        | {
+            id: string;
+            action: "set";
+            key: "model" | "effort" | "serviceTier" | "fastMode";
+            value: string;
+            version: string;
+          };
       output: SessionOptions;
     };
     "grid.answer": {
@@ -74,16 +84,21 @@ declare module "orca" {
         offset: number;
         content: string;
       };
-      output: { received: number; revision?: string };
+      output: { received: number; revision?: string; contentHash?: string };
     };
     "grid.openFile": {
       input: {
         id: string;
         scope: string;
         href: string;
-        destination: FileDestination | "info" | "side";
+        destination: FileDestination | "info" | "side" | "head";
       };
-      output: FileInfo | SideFile | { opened: true };
+      output:
+        | FileInfo
+        | SideFile
+        | { opened: true }
+        | { head: "tracked" | "untracked"; text: string }
+        | { head: "unavailable" };
     };
     "grid.attachmentAction": {
       input: { key: string; destination: "system" | "finder" | "info" };
@@ -119,7 +134,14 @@ declare module "orca" {
       output: { token?: string; received?: number };
     };
     "grid.sendFiles": {
-      input: { id: string; text: string; attachments: string[]; key: string; nonce: string };
+      input: {
+        id: string;
+        text: string;
+        attachments: string[];
+        key: string;
+        nonce: string;
+        steer?: boolean;
+      };
       output: {
         id: string;
         accepted: true;
@@ -138,7 +160,7 @@ declare module "orca" {
         content: string;
       };
     };
-    "grid.list": { input: { fresh?: boolean }; output: { sessions: Session[] } };
+    "grid.list": { input: { fresh?: boolean }; output: { sessions: Session[]; partial?: boolean } };
     "grid.read": { input: { id: string; limit: number; ifVersion?: string }; output: History };
     "grid.queue": {
       input: {
@@ -202,7 +224,7 @@ export const statusLabel = (s: string) =>
   )[s] || "상태 확인 중";
 export function recent(sessions: Session[], slots: readonly (string | null)[]) {
   const selected = new Set(slots);
-  const key = (s: Session) => s.project || s.workspace || s.id;
+  const key = (s: Session) => s.projectId || s.project || s.workspaceId || s.workspace || s.id;
   const projects = new Set(sessions.filter((s) => selected.has(s.id)).map(key));
   const preferred: Session[] = [];
   const rest: Session[] = [];
