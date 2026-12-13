@@ -1,4 +1,7 @@
-import { WorkingCopy, snapshot, confirmFile } from "./file-edit";
+import { snapshot, confirmFile } from "./file-edit";
+import { storedPaths } from "./pane-recovery";
+import { PaneDocument, matchesFile } from "./pane-document";
+import { fileOptions, saveAs, paneActionsCss } from "./pane-actions";
 import { fileEditor, type Surface, type EditorMode } from "./file-editor";
 import { element as el } from "./markdown";
 import { glyph, fileIcon } from "./glyph";
@@ -9,6 +12,8 @@ import {
   renderSideFile,
   fileName,
   isMarkdown,
+  isPreviewable,
+  sidePreviewCss,
   type SideFile,
   type FileSource,
 } from "./side-file";
@@ -16,11 +21,10 @@ import {
 const widthKey = "grid.side.width.v1";
 const initialWidth = 38;
 const closeIcon = "M6 6l12 12M18 6 6 18";
-type Tab = {
-  source: FileSource;
-  file: SideFile;
+const autosaveKey = "grid.file.autosave.v1";
+type Tab = PaneDocument & {
   mode: EditorMode | "preview";
-  copy?: WorkingCopy;
+  transient?: string;
   surface?: Surface;
   comparison?: Surface;
   noRich?: boolean;
@@ -133,10 +137,94 @@ export function createFilePane(frame: HTMLElement, reveal: () => void, writable:
   let owner: HTMLElement | undefined;
   let closing = false;
   const title = (tab: Tab) => tab.file.relative.split("/").at(-1)!;
-  const busy = (tab: Tab) => !!tab.copy?.pending;
-  const dirty = (tab: Tab) => !!tab.copy?.dirty;
+  const busy = (tab: Tab) => tab.busy;
+  const dirty = (tab: Tab) => tab.dirty;
+  let boardKey = "";
+  let loading = Promise.resolve();
+  const scopes = new Map<string, string>();
+  let autosave = false,
+    disposed = false;
+  const life = new AbortController();
+
+  function makeTab(source: FileSource, file: SideFile, mode: Tab["mode"]): Tab {
+    const tab: Tab = Object.assign(
+      new PaneDocument(source, file, {
+        notify: () => {
+          tab.transient = undefined;
+          status(tab);
+        },
+        reload: () => {
+          if (!documents.includes(tab)) return;
+          dispose(tab);
+          if (selected === tab) activate(tab, false, false);
+          else paintTabs();
+        },
+        save: () => void saveTab(tab),
+        autosave: () => autosave && !closing && !disposed && writable(),
+      }),
+      { mode, top: 0, left: 0 },
+    );
+    return tab;
+  }
+  async function restore(scope: string) {
+    if (disposed || !writable() || !scope || boardKey === scope) return;
+    boardKey = scope;
+    loading = (async () => {
+      const paths = await storedPaths(scope).catch(() => []);
+      for (const name of paths) {
+        if (disposed || boardKey !== scope || !writable()) return;
+        if (documents.some((tab) => "href" in tab.source && tab.file.path === name)) continue;
+        const tab = makeTab(
+          { id: "", scope: "", href: "" },
+          { path: name, relative: name.split("/").at(-1)!, kind: "text", text: "" },
+          "source",
+        );
+        if (!(await tab.recover(scope))) continue;
+        if (disposed || boardKey !== scope || !writable()) return;
+        documents.push(tab);
+        const active = tab.draft && scopes.get(tab.draft.source.id);
+        if (active) void tab.check(active);
+      }
+      if (!documents.length || disposed || boardKey !== scope) return;
+      if (!selected && !panel.hasAttribute("aria-busy")) activate(documents.at(-1)!, false, false);
+      else paintTabs();
+    })();
+    return loading;
+  }
+  async function flush() {
+    await Promise.all(documents.map((tab) => tab.flush()));
+  }
+  function resume(id: string, scope: string) {
+    scopes.set(id, scope);
+    for (const tab of documents) if (tab.draft?.source.id === id) void tab.check(scope);
+  }
+  function observe() {
+    if (
+      disposed ||
+      closing ||
+      document.hidden ||
+      panel.hidden ||
+      !selected ||
+      !writable() ||
+      panel.hasAttribute("aria-busy") ||
+      document.querySelector("dialog[open]")
+    )
+      return;
+    if (selected.draft) {
+      const scope = scopes.get(selected.draft.source.id);
+      if (scope) void selected.check(scope);
+    } else void selected.check();
+  }
+  async function saveCopy(tab: Tab) {
+    const text = tab.text;
+    const result = await saveAs(title(tab), text);
+    if (result === "failed" && selected === tab)
+      report("사본을 저장하지 못했어요. 내용을 복사해 보관하세요.");
+    return result === "saved" && text === tab.text;
+  }
 
   function report(message = "") {
+    note.classList.remove("tip");
     note.replaceChildren(message);
     note.hidden = !message;
   }
@@ -145,21 +233,29 @@ export function createFilePane(frame: HTMLElement, reveal: () => void, writable:
     const strip = tabs.children[documents.indexOf(tab)];
     strip?.classList.toggle("dirty", dirty(tab));
     strip?.classList.toggle("saving", busy(tab));
-    if (selected !== tab || !copy) return;
+    if (selected !== tab) return;
+    const button = (label: string, run: () => void) => {
+      const item = el("button", "", label);
+      item.type = "button";
+      item.disabled = busy(tab);
+      item.onclick = (e) => {
+        if (e.isTrusted) run();
+      };
+      note.append(item);
+    };
+    if (tab.draft) {
+      report(tab.problem || "복구본입니다. 원본 파일을 확인하거나 사본으로 저장하세요.");
+      button("사본 저장", () => void saveCopy(tab));
+      return;
+    }
+    if (!copy) return;
     const save = actions.querySelector<HTMLButtonElement>(".file-save");
-    if (save) save.disabled = !dirty(tab) || busy(tab) || !!copy.conflict;
-    report(copy.error);
+    if (save) save.disabled = !copy.canSave || !writable();
+    const warning = copy.error || tab.warning;
+    report(warning || tab.transient);
+    if (!warning && tab.transient) note.classList.add("tip");
     if (copy.conflict) {
       report("디스크에서 파일이 변경됐어요.");
-      const button = (label: string, run: () => void) => {
-        const item = el("button", "", label);
-        item.type = "button";
-        item.disabled = !!copy.pending;
-        item.onclick = (e) => {
-          if (e.isTrusted) run();
-        };
-        note.append(item);
-      };
       button("비교", () => switchMode(tab, "changes"));
       button("다시 로드", () => void reload(tab));
       button("덮어쓰기", async () => {
@@ -173,10 +269,13 @@ export function createFilePane(frame: HTMLElement, reveal: () => void, writable:
           await saveTab(tab, true);
         }
       });
+    } else if (warning && copy.dirty) {
+      button("사본 저장", () => void saveCopy(tab));
     }
   }
   async function saveTab(tab: Tab, overwrite = false) {
     if (!tab.copy || !writable() || !documents.includes(tab)) return false;
+    tab.cancelAutosave();
     tab.surface?.stopUndoGroup?.();
     const saved = await tab.copy.save(overwrite);
     if (selected === tab && tab.mode === "changes") {
@@ -188,14 +287,15 @@ export function createFilePane(frame: HTMLElement, reveal: () => void, writable:
   async function allowClose(tab: Tab) {
     if (busy(tab)) await tab.copy!.pending;
     if (!dirty(tab)) return true;
+    const copyOnly = !tab.copy || !!(tab.problem || tab.copy.error || tab.copy.conflict);
     const choice = await confirmFile(
       "저장되지 않은 변경사항",
       "‘" + title(tab) + "’에 저장되지 않은 변경사항이 있습니다. 닫기 전에 저장하시겠습니까?",
-      "저장",
+      copyOnly ? "사본 저장" : "저장",
       "저장하지 않음",
     );
     if (choice === "ok") {
-      if (await saveTab(tab)) return true;
+      if (copyOnly ? await saveCopy(tab) : await saveTab(tab)) return true;
       activate(tab);
       return false;
     }
@@ -221,6 +321,8 @@ export function createFilePane(frame: HTMLElement, reveal: () => void, writable:
       }
       if (targets.some((t) => t.copy?.text !== allowed.get(t) || busy(t))) return;
       for (const target of targets) {
+        if (dirty(target)) void target.discard();
+        target.stop();
         dispose(target);
         documents.splice(documents.indexOf(target), 1);
       }
@@ -254,7 +356,10 @@ export function createFilePane(frame: HTMLElement, reveal: () => void, writable:
       select.title = tab.file.path;
       select.append(glyph(fileIcon), el("span", "clip", name));
       select.setAttribute("aria-pressed", String(tab === selected));
-      select.onclick = () => activate(tab);
+      select.onclick = () => {
+        activate(tab);
+        observe();
+      };
       strip.append(
         select,
         tool(name + " 닫기", closeIcon, () => void close(tab)),
@@ -293,6 +398,7 @@ export function createFilePane(frame: HTMLElement, reveal: () => void, writable:
   function toolbar(tab: Tab) {
     const { file, copy, source } = tab;
     const md = isMarkdown(file.relative);
+    const previewable = isPreviewable(file.relative);
     actions.replaceChildren();
     const mode = (name: Tab["mode"], label: string, shape: string) => {
       const control = tool(label, shape, () => switchMode(tab, name));
@@ -307,9 +413,9 @@ export function createFilePane(frame: HTMLElement, reveal: () => void, writable:
       group.append(mode("source", md ? "소스" : "편집", md ? code : fileIcon));
       if (md && !tab.noRich)
         group.append(mode("rich", "리치 에디터", "m4 16 13-13 4 4-13 13-5 1zM14 6l4 4"));
-      group.append(mode("changes", "변경 사항", "M4 3h16v18H4zM8 8h8M12 5v6M8 16h8"));
+      group.append(mode("git", "변경 사항 · Git HEAD", "M4 3h16v18H4zM8 8h8M12 5v6M8 16h8"));
       actions.append(group);
-      if (md) actions.append(mode("preview", "미리보기", eye));
+      if (previewable) actions.append(mode("preview", "미리보기", eye));
       const save = tool(
         "저장 (⌘S)",
         "M4 3h13l4 4v14H3V3zM7 3v6h9V3M7 21v-8h10v8",
@@ -317,7 +423,7 @@ export function createFilePane(frame: HTMLElement, reveal: () => void, writable:
       );
       save.classList.add("file-save");
       actions.append(save);
-    } else if (file.kind === "text" && md) {
+    } else if (file.kind === "text" && previewable) {
       const preview = tab.mode === "preview";
       actions.append(
         tool(preview ? "소스 보기" : "미리보기", preview ? code : eye, () =>
@@ -336,33 +442,70 @@ export function createFilePane(frame: HTMLElement, reveal: () => void, writable:
       actions.append(duplicate);
     }
     const refresh = tool("새로고침", "M20 11a8 8 0 1 0-2 6 M20 4v7h-7", () => void reload(tab));
-    actions.append(refresh);
-    if ("href" in source)
-      actions.append(
-        tool(
-          "원본 편집기에서 열기 · 작업 공간으로 이동",
-          "M14 3h7v7m0-7L10 14m0-9H4v16h15v-7",
-          async () => {
-            if (busy(tab)) return;
-            if (dirty(tab)) {
-              if (
-                (await confirmFile(
-                  "변경사항을 저장할까요?",
-                  "저장한 다음 원본 편집기로 이동합니다.",
-                  "저장 후 열기",
-                )) !== "ok" ||
-                !(await saveTab(tab))
-              )
-                return;
-            }
-            try {
-              await orca.plugin.request("grid.openFile", { ...source, destination: "editor" });
-            } catch (e) {
-              if (tab === selected) report(openFileError(e));
-            }
-          },
-        ),
+    refresh.classList.add("pane-reload");
+    if (!tab.draft) actions.append(refresh);
+    const openInOrca = async () => {
+      if (!("href" in tab.source) || busy(tab) || tab.draft) return;
+      if (dirty(tab)) {
+        if (
+          (await confirmFile(
+            "변경사항을 저장할까요?",
+            "저장한 다음 원본 편집기로 이동합니다.",
+            "저장 후 열기",
+          )) !== "ok" ||
+          !(await saveTab(tab))
+        )
+          return;
+      }
+      if (selected !== tab) return;
+      try {
+        await orca.plugin.request("grid.openFile", { ...tab.source, destination: "editor" });
+      } catch (e) {
+        if (tab === selected) report(openFileError(e));
+      }
+    };
+    if ("href" in source && !tab.draft) {
+      const external = tool(
+        "원본 편집기에서 열기 · 작업 공간으로 이동",
+        "M14 3h7v7m0-7L10 14m0-9H4v16h15v-7",
+        () => void openInOrca(),
       );
+      external.classList.add("pane-external");
+      actions.append(external);
+    }
+    const more = tool("파일 옵션", "M5 12h.1M12 12h.1M19 12h.1", () => {
+      fileOptions(more, [
+        ...(copy ? [{ name: "저장 전 변경", run: () => switchMode(tab, "changes") }] : []),
+        ...(file.kind === "text"
+          ? [
+              { name: "사본 저장…", run: () => void saveCopy(tab) },
+              { name: "내용 복사", run: () => copyText(tab.text) },
+            ]
+          : []),
+        ...(!tab.draft ? [{ name: "새로고침", run: () => void reload(tab) }] : []),
+        ...("href" in source && !tab.draft
+          ? [{ name: "원본 편집기에서 열기", run: () => void openInOrca() }]
+          : []),
+        ...(copy
+          ? [
+              {
+                name: "Grid 파일 자동 저장",
+                checked: autosave,
+                run: () => {
+                  autosave = !autosave;
+                  if (!autosave) documents.forEach((t) => t.cancelAutosave());
+                  void orca.storage
+                    .set(autosaveKey, autosave)
+                    .catch(() => report("자동 저장 설정을 기억하지 못했어요."));
+                },
+              },
+            ]
+          : []),
+      ]);
+    });
+    more.classList.add("file-more-options");
+    more.setAttribute("aria-haspopup", "menu");
+    actions.append(more);
     status(tab);
   }
   async function mount(tab: Tab, jump: boolean, takeFocus: boolean, seq: number) {
@@ -388,11 +531,19 @@ export function createFilePane(frame: HTMLElement, reveal: () => void, writable:
             tab.mode = surface.mode;
             toolbar(tab);
           }
+          tab.transient = surface.notice ?? tab.transient;
+          status(tab);
           if (mode === "changes") tab.comparison = surface;
           else tab.surface = surface;
           activeSurface = surface;
         } catch {
           if (seq !== ticket) return;
+          if (mode === "git") {
+            switchMode(tab, "changes");
+            tab.transient = "Git 기준을 읽지 못해 저장 전 변경을 표시합니다.";
+            status(tab);
+            return;
+          }
           if (mode === "changes") {
             switchMode(tab, tab.surface?.mode ?? "source");
             report("변경 사항을 비교할 수 없어요.");
@@ -436,6 +587,7 @@ export function createFilePane(frame: HTMLElement, reveal: () => void, writable:
       selected.comparison = undefined;
     }
     selected = tab;
+    tab.transient = tab.mode === "changes" ? "저장 전 변경" : undefined;
     report();
     panel.hidden = false;
     panel.removeAttribute("aria-busy");
@@ -452,7 +604,7 @@ export function createFilePane(frame: HTMLElement, reveal: () => void, writable:
     if (closing) return;
     const turn = ++ticket;
     const focusBefore = document.activeElement;
-    const refreshText = refresh?.copy?.text;
+    const refreshText = refresh?.text;
     if (anchor) owner = anchor;
     panel.hidden = false;
     panel.setAttribute("aria-busy", "true");
@@ -463,61 +615,83 @@ export function createFilePane(frame: HTMLElement, reveal: () => void, writable:
     }
     reveal();
     try {
-      const file = await loadSideFile(source);
+      const [file] = await Promise.all([loadSideFile(source), loading]);
       if (turn !== ticket) return;
       const match = documents.findIndex((t) =>
-        "key" in source
-          ? "key" in t.source && source.key === t.source.key
-          : "href" in t.source && source.scope === t.source.scope && t.file.path === file.path,
+        matchesFile(source, t.source, file.path, t.file.path),
       );
       const existing = documents[match];
-      if (
-        refresh &&
-        (refresh !== existing || refresh.copy?.text !== refreshText || busy(refresh))
-      ) {
+      if (refresh && (refresh !== existing || refresh.text !== refreshText || busy(refresh))) {
         panel.removeAttribute("aria-busy");
         report("편집 중인 내용이 바뀌어 새로고침을 멈췄어요.");
         return;
       }
       const takeFocus =
         document.activeElement === focusBefore && !(focusBefore instanceof HTMLTextAreaElement);
-      const base = snapshot(file);
-      if (
-        !refresh &&
-        existing &&
-        (dirty(existing) ||
-          busy(existing) ||
-          (existing.copy?.base.revision === base?.revision && base))
-      ) {
-        existing.file.line = file.line;
-        existing.file.column = file.column;
-        if (file.line) existing.mode = "source";
-        activate(existing, !!file.line, takeFocus);
-        return;
+      const editable = !!snapshot(file) && "href" in source && writable();
+      const mode: Tab["mode"] =
+        isMarkdown(file.relative) && !file.line
+          ? editable
+            ? "rich"
+            : "preview"
+          : !file.line && !editable && isPreviewable(file.relative)
+            ? "preview"
+            : "source";
+      if (existing) {
+        if (busy(existing)) {
+          activate(existing, false, takeFocus);
+          return;
+        }
+        if (editable && (existing.copy || existing.draft)) {
+          const recovering = !!existing.draft;
+          const state = existing.update(source, file, !!refresh);
+          if (state === "reload") {
+            dispose(existing);
+            existing.noRich = false;
+            if (recovering || existing.mode === "changes") existing.mode = mode;
+          }
+          if (file.line && !refresh) existing.mode = "source";
+          activate(existing, !!file.line && !refresh, takeFocus);
+          return;
+        }
+        if (dirty(existing)) {
+          activate(existing, false, takeFocus);
+          report("원본 파일을 확인할 수 없어 편집한 내용을 유지했어요.");
+          return;
+        }
       }
       remember();
-      const editable = base && "href" in source && writable();
-      const mode =
-        isMarkdown(file.relative) && !file.line ? (editable ? "rich" : "preview") : "source";
-      const tab: Tab = {
+      const tab = makeTab(
         source,
         file,
-        mode: refresh?.mode === "changes" ? mode : (refresh?.mode ?? mode),
-        top: refresh?.top ?? 0,
-        left: refresh?.left ?? 0,
-      };
-      if (editable) tab.copy = new WorkingCopy(source, file.path, base, () => status(tab));
+        refresh?.mode === "changes" ? mode : (refresh?.mode ?? mode),
+      );
+      tab.top = refresh?.top ?? 0;
+      tab.left = refresh?.left ?? 0;
+      if (editable) await tab.start(boardKey);
+      if (turn !== ticket || disposed) {
+        tab.stop();
+        return;
+      }
       if (match >= 0) {
+        if (dirty(existing) || busy(existing)) {
+          tab.stop();
+          activate(existing, false, takeFocus);
+          return;
+        }
+        existing.stop();
         dispose(existing);
         documents[match] = tab;
       } else {
         if (documents.length >= 10) {
           const i = documents.findIndex((t) => !dirty(t) && !busy(t));
           if (i < 0) {
+            tab.stop();
             panel.removeAttribute("aria-busy");
             report("열려 있는 파일을 저장하거나 닫은 뒤 다시 시도하세요.");
             return;
           }
+          documents[i].stop();
           dispose(documents[i]);
           documents.splice(i, 1);
         }
@@ -540,17 +714,34 @@ export function createFilePane(frame: HTMLElement, reveal: () => void, writable:
   panel.append(header, pathBar, note, body);
   frame.append(panel);
   resizePane(panel, frame);
+  void orca.storage
+    .get(autosaveKey)
+    .then((value) => {
+      autosave = value === true;
+    })
+    .catch(() => {});
+  panel.addEventListener("compositionstart", () => selected?.composition(true), true);
+  panel.addEventListener("compositionend", () => selected?.composition(false), true);
+  window.addEventListener("focus", observe, { signal: life.signal });
+  document.addEventListener("visibilitychange", observe, { signal: life.signal });
+  const watcher = setInterval(observe, 12000);
   panel.addEventListener(
     "keydown",
     (e) => {
       if (!e.isTrusted || e.isComposing || e.keyCode === 229) return;
       if (selected?.copy && (e.metaKey || e.ctrlKey) && !e.altKey) {
+        if (e.shiftKey && e.code === "KeyS") {
+          e.preventDefault();
+          e.stopPropagation();
+          if (!e.repeat) void saveCopy(selected);
+          return;
+        }
         if (!e.shiftKey && e.code === "KeyS") {
           e.preventDefault();
           e.stopPropagation();
           if (!e.repeat) void saveTab(selected);
         }
-        if (e.shiftKey && e.code === "KeyV" && isMarkdown(selected.file.relative)) {
+        if (e.shiftKey && e.code === "KeyV" && isPreviewable(selected.file.relative)) {
           e.preventDefault();
           e.stopPropagation();
           switchMode(
@@ -571,13 +762,28 @@ export function createFilePane(frame: HTMLElement, reveal: () => void, writable:
   };
   return {
     open,
+    restore,
+    resume,
+    flush,
     dispose() {
-      documents.forEach(dispose);
+      disposed = true;
+      life.abort();
+      clearInterval(watcher);
+      ++ticket;
+      documents.forEach((tab) => {
+        tab.stop();
+        dispose(tab);
+      });
     },
   };
 }
 
-export const filePaneCss = `
+export const filePaneCss =
+  paneActionsCss +
+  sidePreviewCss +
+  `
+.file-more-options svg{stroke-width:4}
+
 .file-pane{display:flex;flex-direction:column;position:relative;min-width:0;min-height:0;flex:0 0 38%;background:var(--bg);border-left:1px solid var(--line)}
 .file-divider{position:absolute;left:-5px;top:0;bottom:0;width:9px;cursor:col-resize;z-index:9;touch-action:none;outline:none}
 .file-divider:is(:hover,.drag,:focus-visible)::after{content:"";position:absolute;inset:0 3px;background:var(--accent);opacity:.55}

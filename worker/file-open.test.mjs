@@ -1,4 +1,5 @@
 import { assert, test } from "orca/testing";
+import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
   chmod,
@@ -526,11 +527,13 @@ test("edits use Orca's disk precondition, preserve BOM and CRLF and refresh the 
     const first = await read();
     assert.equal(first.text, "# 제목\r\n\r\n📝\r\n");
     assert.match(first.revision, /^[a-f0-9]{64}$/);
+    assert.equal(first.contentHash, createHash("sha256").update("# 제목\n\n📝\n").digest("hex"));
     assert.equal(first.disk, undefined);
     const saved = await chunk(first.revision, "새\n내용\n");
     assert.equal(saved.received, Buffer.byteLength("새\n내용\n"));
     assert.notEqual(saved.revision, first.revision);
     assert.equal(saved.revision, (await read()).revision);
+    assert.equal(saved.contentHash, createHash("sha256").update("새\n내용\n").digest("hex"));
     assert.deepEqual(writes(), [
       {
         worktree: "identity:wt2:local:checkout",
@@ -665,4 +668,118 @@ test("concurrent save and host disk conflict never fall back to an unconditional
     await assert.rejects(chunk(revision, "D"), { code: "conflict" });
     assert.equal(writes().length, 3);
     assert.equal(await readFile(path, "utf8"), "sample");
+  }));
+
+function localGit(root, ...args) {
+  execFileSync(
+    "/usr/bin/git",
+    [
+      "-c",
+      "core.hooksPath=/dev/null",
+      "-c",
+      "commit.gpgsign=false",
+      "-c",
+      "user.name=Fixture",
+      "-c",
+      "user.email=fixture@example.invalid",
+      ...args,
+    ],
+    {
+      cwd: root,
+      env: {
+        PATH: "/usr/bin:/bin",
+        GIT_CONFIG_GLOBAL: "/dev/null",
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_ALLOW_PROTOCOL: "",
+      },
+      stdio: "pipe",
+    },
+  );
+}
+
+test("read Git HEAD for the selected workspace file, not index or current disk contents", () =>
+  fixture(async ({ root, action, calls }) => {
+    const get = () => action("head", "a b.md#L12");
+    assert.deepEqual(await get(), { head: "unavailable" });
+    localGit(root, "init", "-q", "-b", "main");
+    assert.deepEqual(await get(), { head: "untracked", text: "" });
+    const filename = join(root, "a b.md");
+    await writeFile(filename, "\uFEFF# Original\r\n");
+    localGit(root, "add", "--", "a b.md");
+    localGit(root, "commit", "-qm", "Initial");
+    await writeFile(filename, "Staged");
+    localGit(root, "add", "--", "a b.md");
+    await writeFile(filename, "Working copy");
+    assert.deepEqual(await get(), { head: "tracked", text: "# Original\n" });
+    localGit(root, "commit", "-qm", "Next");
+    assert.deepEqual(await get(), { head: "tracked", text: "Staged" });
+    assert.equal(await readFile(filename, "utf8"), "Working copy");
+    const next = "other.txt";
+    await writeFile(join(root, next), "new");
+    assert.deepEqual(await action("head", next), { head: "untracked", text: "" });
+    assert.ok(calls.every(([method]) => method === "worktree"));
+  }));
+
+test("Git preview handles literal paths in nested projects, refuses symlinks, private files and stale sessions", () =>
+  fixture(async ({ root, action, page, base }) => {
+    const sub = join(root, "nested");
+    await mkdir(sub);
+    localGit(sub, "init", "-q", "-b", "main");
+    const name = "--다음 [문서]*.md";
+    await writeFile(join(sub, name), "한글");
+    await writeFile(join(sub, ".env.local"), "private");
+    await writeFile(join(sub, "bytes"), Buffer.from([0, 1]));
+    await writeFile(join(sub, "large"), Buffer.alloc(512 * 1024 + 1, 0x41));
+    await writeFile(join(sub, "private.txt"), "-----BEGIN " + "PRIVATE KEY-----");
+    localGit(sub, "add", "-f", "--", ".");
+    localGit(sub, "commit", "-qm", "Initial");
+    assert.deepEqual(await action("head", "nested/" + name), { head: "tracked", text: "한글" });
+    for (const path of ["bytes", "private.txt", "large", ".env.local"]) {
+      await writeFile(join(sub, path), "now text");
+      assert.deepEqual(await action("head", "nested/" + path), { head: "unavailable" });
+    }
+    await symlink(join(sub, name), join(root, "alias"));
+    assert.deepEqual(await action("head", "alias"), { head: "unavailable" });
+    await assert.rejects(action("head", join(base, "other")), /file_outside/);
+    page.epoch = "new";
+    await assert.rejects(action("head", "nested/" + name), /conflict/);
+  }, "folder"));
+
+test("an explicit PDF open stays next to Grid and checks the PDF signature", () =>
+  fixture(async ({ root, action, calls }) => {
+    const path = join(root, "document.pdf");
+    await writeFile(path, "<h1>not a PDF</h1>");
+    await assert.rejects(action("browser", "document.pdf"), /file_unsupported/);
+    await writeFile(path, "%PDF-1.7\n");
+    assert.equal((await action("side", "document.pdf")).pdf, true);
+    await action("browser", "document.pdf");
+    assert.deepEqual(calls.at(-1), [
+      "tab",
+      "create",
+      "--worktree",
+      "id:folder:Grid",
+      "--url=" + pathToFileURL(path).href,
+      "--split",
+      "right",
+    ]);
+  }));
+
+test("Git comparisons respect the workspace root and accept only linked checkout metadata", () =>
+  fixture(async ({ base, root, action }) => {
+    const repository = join(base, "repo");
+    await mkdir(repository);
+    localGit(repository, "init", "-q", "-b", "main");
+    await writeFile(join(repository, "a b.md"), "separate");
+    localGit(repository, "add", "--", "a b.md");
+    localGit(repository, "commit", "-qm", "Initial");
+    await writeFile(join(root, ".git"), "gitdir: " + join(repository, ".git") + "\n");
+    assert.deepEqual(await action("head", "a b.md"), { head: "unavailable" });
+    await unlink(join(root, ".git"));
+    await symlink(join(repository, ".git"), join(root, ".git"));
+    assert.deepEqual(await action("head", "a b.md"), { head: "unavailable" });
+    await unlink(join(root, ".git"));
+    localGit(repository, "worktree", "add", "--detach", "-q", join(root, "linked"), "HEAD");
+    assert.deepEqual(await action("head", "linked/a b.md"), { head: "tracked", text: "separate" });
+    localGit(base, "init", "-q", "-b", "main");
+    assert.deepEqual(await action("head", "a b.md"), { head: "unavailable" });
   }));

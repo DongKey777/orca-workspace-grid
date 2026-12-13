@@ -1,5 +1,6 @@
 import { chatScope } from "./native-chat.mjs";
 import { readSideFile } from "./side-file.mjs";
+import { readGitHead } from "./git-head.mjs";
 import { execFile } from "node:child_process";
 import { realpath, lstat } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -152,7 +153,7 @@ async function localFile(root, path) {
   // Use the resolved relative name, so the CLI never follows a link supplied in chat.
   const name = relative(physical, file);
   if (name.includes(":")) refuse("invalid_params");
-  return { name, file, direct: candidate.normalize() === file.normalize() };
+  return { name, file, root: physical, direct: candidate.normalize() === file.normalize() };
 }
 
 function launchMacFile(args, signal) {
@@ -239,7 +240,7 @@ async function resolveChatFile({ id, scope, href }, signal, targetFor, native, c
 }
 
 export async function readChatSide(input, signal, targetFor, native, cli, caller) {
-  const { file, name, direct, selector, runtimeId, line, column } = await resolveChatFile(
+  const { file, name, direct, selector, runtimeId, line, column, root } = await resolveChatFile(
     input,
     signal,
     targetFor,
@@ -261,7 +262,7 @@ export async function readChatSide(input, signal, targetFor, native, cli, caller
     fileError(error);
   });
   check(signal);
-  return { ...snapshot, selector, runtimeId };
+  return { ...snapshot, selector, runtimeId, root, direct };
 }
 
 export async function openChatFile(
@@ -273,9 +274,18 @@ export async function openChatFile(
   { gridWorkspace, launch = launchMacFile, caller } = {},
 ) {
   const { destination = "editor" } = input;
-  if (destination === "side") {
-    const { preview } = await readChatSide(input, signal, targetFor, native, cli, caller);
-    return preview;
+  if (destination === "side" || destination === "head") {
+    const { preview, root, direct } = await readChatSide(
+      input,
+      signal,
+      targetFor,
+      native,
+      cli,
+      caller,
+    );
+    if (destination === "side") return preview;
+    if (!direct || preview.kind !== "text") return { head: "unavailable" };
+    return readGitHead(root, preview.path, signal);
   }
   if (!["editor", "system", "finder", "browser", "info"].includes(destination))
     refuse("invalid_params");
@@ -291,7 +301,13 @@ export async function openChatFile(
     return fileSystemAction(file, destination, signal, launch);
   const { html } = await fileSystemAction(file, "info", signal);
   if (destination === "browser") {
-    if (!html || !source || typeof source !== "string") refuse("not_permitted", "file_unsupported");
+    let pdf = false;
+    if (!html && !bundle.test(file) && /\.pdf$/i.test(file)) {
+      const snapshot = await readSideFile({ path: file, relative: name }, signal).catch(fileError);
+      pdf = snapshot.preview.pdf === true;
+    }
+    if ((!html && !pdf) || !source || typeof source !== "string")
+      refuse("not_permitted", "file_unsupported");
     if (source !== (await gridWorkspace())) refuse("conflict");
     check(signal);
     // The chat owns the file, but its browser tab belongs beside the visible Grid.

@@ -127,7 +127,11 @@ export function createFileSaves(targetFor, native, cli) {
       const after = await inspect();
       if (after.disk !== content || after.preview.path !== preview.path || !after.preview.revision)
         fail("conflict");
-      return { received: bytes.length, revision: after.preview.revision };
+      return {
+        received: bytes.length,
+        revision: after.preview.revision,
+        contentHash: after.preview.contentHash,
+      };
     } finally {
       writing.delete(preview.path);
     }

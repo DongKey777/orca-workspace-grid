@@ -3,7 +3,7 @@ const namedFile =
   /^(?:README|LICENSE|NOTICE|Dockerfile|Containerfile|Makefile|Gemfile|Rakefile|Procfile|Jenkinsfile|CMakeLists\.txt|\.gitignore|\.gitattributes|\.editorconfig)$/i;
 const extension = /\.[\p{L}][\p{L}\p{N}_+-]{0,18}$/u;
 const common =
-  /\.(?:mdx?|markdown|txt|rst|[cm]?[tj]sx?|html?|css|scss|jsonc?|jsonl|xml|toml|ya?ml|csv|sql|sh|py|go|rb|rs|kt[s]?|java|swift|vue|svelte|c|h|cpp|hpp|png|jpe?g|webp|gif|svg|pdf|diff|patch)$/i;
+  /\.(?:mdx?|markdown|txt|rst|[cm]?[tj]sx?|html?|css|scss|jsonc?|jsonl|xml|toml|ya?ml|csv|tsv|ipynb|sql|sh|py|go|rb|rs|kt[s]?|java|swift|vue|svelte|c|h|cpp|hpp|png|jpe?g|webp|gif|svg|pdf|diff|patch)$/i;
 
 // Only recognise likely paths here. The worker resolves the selected file against
 // the current conversation on click. Rendering chat never looks up local files.

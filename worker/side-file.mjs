@@ -1,4 +1,4 @@
-import { createHmac, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import { isUtf8 } from "node:buffer";
 import { constants } from "node:fs";
 import { access, lstat, open, realpath } from "node:fs/promises";
@@ -116,6 +116,12 @@ export async function readSideFile(target, signal, grant) {
       at += bytesRead;
     }
     const preview = { ...target, ...contents(data) };
+    if (
+      preview.reason === "binary" &&
+      /\.pdf$/i.test(path) &&
+      data.subarray(0, 5).equals(Buffer.from("%PDF-"))
+    )
+      preview.pdf = true;
     let disk;
     if (
       grant &&
@@ -129,6 +135,9 @@ export async function readSideFile(target, signal, grant) {
       ))
     ) {
       disk = data.toString("utf8");
+      preview.contentHash = createHash("sha256")
+        .update(preview.text.replace(/\r\n/g, "\n"))
+        .digest("hex");
       // Never trust a path supplied with a save. Bind a worker-private token to
       // the exact file the requesting panel saw, including BOM and line endings.
       preview.revision = createHmac("sha256", revisionKey)
