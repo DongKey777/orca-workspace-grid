@@ -52,7 +52,7 @@ function fixture() {
           if (raw.reject) return { ok: false };
           if (raw.lost) throw new Error("lost response");
           const { key, value } = params;
-          raw.current[key] = value;
+          raw.current[key] = key === "fastMode" ? value === "true" : value;
           return { ok: true, value: { key, value, options: { [key]: value } } };
         }
         default:
@@ -152,5 +152,107 @@ test("one competing pick wins, unconfirmed or refused writes do not retry", asyn
     state.raw[key] = true;
     await assert.rejects(state.set((await state.get()).version, "model", "beta"));
     assert.equal(state.writes.length, 1);
+  }
+});
+
+test("speed uses only the active model's tier IDs, not labels, and retains the Standard choice", async () => {
+  const { raw, get, set, writes } = fixture();
+  raw.models[0].serviceTiers = [
+    { label: "Fast", value: "priority" },
+    { label: "Flex", value: "flex" },
+  ];
+  raw.models[1].serviceTiers = [{ label: "Other", value: "other" }];
+  raw.current.serviceTier = "default";
+  raw.accountUsage = true;
+  raw.canSwitchAccount = true;
+  raw.accountId = "secret-person";
+  const view = await get();
+  assert.deepEqual(view.speed, {
+    key: "serviceTier",
+    choices: [
+      { value: "default", label: "Standard" },
+      { value: "priority", label: "Fast" },
+      { value: "flex", label: "Flex" },
+    ],
+    value: "default",
+  });
+  assert.equal(view.accountControls, true);
+  assert.doesNotMatch(JSON.stringify(view), /secret-person/);
+  for (const invalid of ["Fast", "other", "unsupported"])
+    await assert.rejects(set(view.version, "serviceTier", invalid), { code: "not_permitted" });
+  await assert.rejects(set(view.version, "fastMode", "true"), { code: "not_permitted" });
+  for (const key of ["accountId", "agent", "permissionMode", "newOption"])
+    await assert.rejects(set(view.version, key, "anything"), { code: "invalid_params" });
+  assert.equal(writes.length, 0);
+  const fast = await set(view.version, "serviceTier", "priority");
+  assert.equal(fast.speed.value, "priority");
+  const flex = await set(fast.version, "serviceTier", "flex");
+  const normal = await set(flex.version, "serviceTier", "default");
+  assert.equal(normal.speed.value, "default");
+  await set(normal.version, "serviceTier", "default");
+  assert.deepEqual(
+    writes.map(({ key, value }) => [key, value]),
+    [
+      ["serviceTier", "priority"],
+      ["serviceTier", "flex"],
+      ["serviceTier", "default"],
+    ],
+  );
+});
+
+test("boolean Fast requires explicit session and model support and encodes a string on the wire", async () => {
+  const { raw, get, set, target, writes } = fixture();
+  target.agent = "claude";
+  raw.current.model = "resolved";
+  raw.current.fastMode = false;
+  raw.current.fastModeState = "cooldown";
+  raw.models[0].resolvedModel = "resolved";
+  raw.models[0].supportsFastMode = true;
+  raw.fastModeSupport = { supported: true };
+  raw.listedModelIds = ["alpha"];
+  const view = await get();
+  assert.equal(view.speed.key, "fastMode");
+  assert.equal(view.speed.value, "false");
+  assert.equal(view.speed.cooldown, true);
+  await assert.rejects(set(view.version, "fastMode", true), { code: "invalid_params" });
+  await assert.rejects(set(view.version, "fastMode", "fast"), { code: "not_permitted" });
+  const fast = await set(view.version, "fastMode", "true");
+  assert.equal(fast.speed.value, "true");
+  const standard = await set(fast.version, "fastMode", "false");
+  assert.equal(standard.speed.value, "false");
+  assert.deepEqual(
+    writes.map((w) => w.value),
+    ["true", "false"],
+  );
+});
+
+test("speed writes recheck model capability and do not assume fallback or unknown capabilities", async () => {
+  for (const change of [
+    (raw) => {
+      raw.models[0].supportsFastMode = false;
+    },
+    (raw) => {
+      raw.fastModeSupport = { supported: false };
+    },
+    (raw) => {
+      raw.modelsKnown = false;
+    },
+    (raw) => {
+      raw.current.fallbackModel = "beta";
+    },
+    (raw) => {
+      raw.listedModelIds = ["beta"];
+    },
+    (raw) => {
+      raw.models[0].serviceTiers = [{ value: "flex", label: "Flex" }];
+    },
+  ]) {
+    const { get, set, raw, writes } = fixture();
+    raw.models[0].supportsFastMode = true;
+    raw.fastModeSupport = { supported: true };
+    const { version } = await get();
+    change(raw);
+    await assert.rejects(set(version, "fastMode", "true"), { code: "conflict" });
+    assert.equal(writes.length, 0);
   }
 });

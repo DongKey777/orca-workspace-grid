@@ -10,6 +10,7 @@ const issues = new Map([
     "restore_failed",
     "저장된 연결을 복원하지 못했어요. 잠시 후 다시 시도하거나 연결을 해제한 뒤 새로 연결하세요.",
   ],
+  ["reconnecting", "실시간 연결을 다시 시도하고 있어요."],
   ["conflict", "연결 상태가 바뀌었어요. 창을 다시 열어 확인하세요."],
   [
     "not_trusted",
@@ -114,10 +115,21 @@ export function connectionDialog(welcome?: StreamWelcome) {
       void run({ action: "status" });
     }
   }
+  let restoring = false;
+  function onChange() {
+    if (restoring && !busy && dialog.open && !document.hidden) {
+      restoring = false;
+      void run({ action: "status" });
+    }
+  }
+  let subscription: { dispose(): void } | undefined;
   document.addEventListener("visibilitychange", refreshStatus);
+  document.addEventListener("visibilitychange", onChange);
   dialog.onclose = () => {
     clearTimeout(poll);
+    subscription?.dispose();
     document.removeEventListener("visibilitychange", refreshStatus);
+    document.removeEventListener("visibilitychange", onChange);
     field.value = "";
     dialog.remove();
   };
@@ -191,7 +203,9 @@ export function connectionDialog(welcome?: StreamWelcome) {
       manual.hidden = !available || !!(first && available);
       feedback.textContent =
         state.connected || !issue ? "" : (issues.get(issue) ?? "자동 연결을 확인하지 못했어요.");
-      if (state.issue === "restore_failed" && state.configured && !state.connected) {
+      restoring = state.issue === "reconnecting";
+      if (restoring) subscription ??= orca.plugin.on?.("grid.changed", onChange);
+      if ((state.issue === "restore_failed" || restoring) && state.configured && !state.connected) {
         mode = "manual";
         field.hidden =
           auto.hidden =
@@ -202,7 +216,9 @@ export function connectionDialog(welcome?: StreamWelcome) {
             true;
         extra.hidden = false;
         later.hidden = !welcome;
-        hint.textContent = "연결을 해제해도 기존 대화와 배치는 유지돼요.";
+        hint.textContent = restoring
+          ? "다시 연결될 때까지 저장된 대화를 표시합니다."
+          : "연결을 해제해도 기존 대화와 배치는 유지돼요.";
         detail.textContent = "Orca에 등록된 기기 권한은 원본 설정에서 별도로 취소할 수 있어요.";
       } else if (state.connected) {
         show("connected");

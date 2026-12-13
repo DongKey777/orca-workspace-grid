@@ -231,3 +231,16 @@ test("launcher is stable across updates, separate per profile and never overwrit
     await rm(home, { recursive: true, force: true });
   }
 });
+
+test("a partial inventory may reuse a verified hidden folder, never create or hide a project", async () => {
+  const { create, state, project, grid, calls } = fixture();
+  project.hidden = true;
+  state.projects.push(project);
+  state.workspaces.push(grid);
+  state.truncated = true;
+  const nav = create();
+  assert.equal(await nav.run(), "opened");
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].slice(0, 2), ["plugin", "open"]);
+  nav.dispose();
+});

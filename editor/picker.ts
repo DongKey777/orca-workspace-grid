@@ -1,12 +1,13 @@
+import { byPin, pinned, workspaceGroup } from "./session-actions";
 import { element as el } from "./markdown";
 import { statusLabel, type Session } from "./protocol";
 import { button, dot, icon, subtitle, title } from "./view";
 
 export function label(s: Session) {
-  return (
+  const base =
     [s.project, s.workspace].filter((v, i, a) => v && a.indexOf(v) === i).join(" · ") ||
-    "기타 작업 공간"
-  );
+    "기타 작업 공간";
+  return s.disambiguator ? base + " · " + s.disambiguator : base;
 }
 
 function ago(ts: number) {
@@ -24,15 +25,19 @@ export function picker(
   selected: (string | null)[],
   pick: (s: Session) => void,
   origin: HTMLElement,
+  partial = false,
 ): () => void {
   const pane = origin.closest<HTMLElement>("[data-slot]");
   const anchor = pane?.querySelector<HTMLElement>(".choose") ?? origin;
   const current = selected[Number(pane?.dataset.slot)];
   const active = sessions.find((s) => s.id === current);
   const groups = new Map<string, Session[]>();
-  if (active) groups.set(label(active), []);
-  for (const s of [...sessions].sort((a, b) => b.updatedAt - a.updatedAt)) {
-    const key = label(s);
+  if (active) groups.set(workspaceGroup(active), []);
+  for (const s of byPin(
+    [...sessions].sort((a, b) => b.updatedAt - a.updatedAt),
+    pinned,
+  )) {
+    const key = workspaceGroup(s);
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key)!.push(s);
   }
@@ -56,6 +61,8 @@ export function picker(
   input.setAttribute("aria-controls", list.id);
   header.append(icon("search"), input, close);
   box.append(header, list);
+  if (partial)
+    box.append(el("div", "picker-partial", "일부 작업 공간의 세션이 목록에서 빠졌어요."));
   let cursor = -1;
   const choices: { row: HTMLElement; session: Session }[] = [];
   const events = new AbortController();
@@ -120,7 +127,9 @@ export function picker(
     cursor = -1;
     list.replaceChildren();
     input.removeAttribute("aria-activedescendant");
-    for (const [name, group] of groups) {
+    for (const group of groups.values()) {
+      if (!group.length) continue;
+      const name = label(group[0]);
       const section = el("div", "picker-group");
       section.setAttribute("role", "group");
       section.setAttribute("aria-label", name);
@@ -128,7 +137,7 @@ export function picker(
       heading.setAttribute("aria-hidden", "true");
       section.append(heading);
       for (const s of group) {
-        const text = [title(s), subtitle(s), s.id].join(" ").toLowerCase();
+        const text = [title(s), subtitle(s), name, s.id].join(" ").toLowerCase();
         if (!words.every((term) => text.includes(term))) continue;
         const row = el("div", "result");
         const index = choices.length;
@@ -136,7 +145,12 @@ export function picker(
         row.setAttribute("role", "option");
         row.setAttribute("aria-selected", "false");
         const content = el("div", "picker-content");
-        const caption = [s.agent, statusLabel(s.state), ago(s.updatedAt)]
+        const caption = [
+          pinned.has(s.id) ? "고정" : "",
+          s.agent,
+          statusLabel(s.state),
+          ago(s.updatedAt),
+        ]
           .filter(Boolean)
           .join(" · ");
         content.append(
@@ -235,5 +249,6 @@ export const pickerCss = `
 .picker-content{flex:1;min-width:0}
 .picker-name{font-size:12px;font-weight:500}
 .picker-open{white-space:nowrap}
+.picker-partial{padding:6px 10px;border-top:1px solid var(--line);font-size:11px;color:var(--muted)}
 .picker-empty{padding:26px 10px;text-align:center;color:var(--muted);font-size:12px}
 `;

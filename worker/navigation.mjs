@@ -93,6 +93,8 @@ function only(list, folder) {
 const explanations = {
   directory: "Grid 전용 폴더나 시작 파일이 변경됐어요. 기존 파일은 그대로 뒀어요.",
   identity: "이 Mac의 Grid 전용 작업 공간을 확인하지 못했어요.",
+  partial:
+    "목록 일부가 빠져 Grid 전용 작업 공간을 확인하지 못했어요. 기존 프로젝트는 그대로 뒀어요.",
   moved: "작업 공간이 바뀌어 전환을 멈췄어요.",
   no_return: "이전 작업 공간이 없어요. 왼쪽에서 프로젝트를 선택하세요.",
   cancelled: "Grid 전환이 취소됐어요.",
@@ -125,9 +127,14 @@ export function createNavigation(
       orca.host.call("project.list"),
       orca.host.call("workspace.list"),
     ]);
-    if (projects.truncated || spaces.truncated) fail("identity");
+
     const project = only(projects.projects, folder);
     const workspace = only(spaces.workspaces, folder);
+    if (
+      (projects.truncated || spaces.truncated) &&
+      !(project?.hidden && workspace && workspace.projectId === project.id)
+    )
+      fail("partial");
     if (workspace && (!project || workspace.projectId !== project.id)) fail("identity");
     return { project, workspace, spaces: spaces.workspaces };
   }

@@ -72,33 +72,115 @@ function connectDesktop(code, runtimeId, onDrop) {
   return connectLocal(code, { runtimeId, port: localEndpoint(runtimeId), onDrop });
 }
 
+const permanent = (reason) =>
+  ["not_permitted", "unauthorized", "invalid_params", "conflict"].includes(reason);
+
+// Match Orca's structured-agent-session-reconnect scheduler. Short-lived
+// reconnects count as another failure even if they sent an initial snapshot.
+function createRetry(clock, setTimer, clearTimer, again) {
+  let timer,
+    deliveringSince,
+    until = 0,
+    delay = 750;
+  function pause() {
+    if (timer !== undefined) clearTimer(timer);
+    timer = undefined;
+  }
+  function reset() {
+    pause();
+    deliveringSince = undefined;
+    delay = 750;
+    until = 0;
+  }
+  function fail(reason, active = true) {
+    pause();
+    if (deliveringSince !== undefined && clock() - deliveringSince >= 10000) delay = 750;
+    deliveringSince = undefined;
+    if (permanent(reason)) {
+      until = Infinity;
+      return;
+    }
+    const wait = delay;
+    until = clock() + wait;
+    delay = Math.min(wait * 2, 30000);
+    if (!active) return;
+    const handle = setTimer(() => {
+      if (timer !== handle) return;
+      timer = undefined;
+      until = 0;
+      again();
+    }, wait);
+    timer = handle;
+    timer.unref?.();
+  }
+  return {
+    fail,
+    pause,
+    reset,
+    get rejected() {
+      return until === Infinity;
+    },
+    get pending() {
+      return until > 0 && until !== Infinity;
+    },
+    begin() {
+      if (clock() < until) return false;
+      pause();
+      until = 0;
+      return true;
+    },
+    delivered() {
+      deliveringSince ??= clock();
+    },
+    resume() {
+      if (!until || until === Infinity) return;
+      reset();
+      again();
+    },
+  };
+}
+
 export function createLive(
   orca,
   pair = pairDesktop,
-  { connect = connectDesktop, clock = Date.now } = {},
+  {
+    connect = connectDesktop,
+    clock = Date.now,
+    setTimer = setTimeout,
+    clearTimer = clearTimeout,
+  } = {},
 ) {
   const visible = new Map(),
     subscriptions = new Map(),
-    dirty = new Set(),
-    retry = new Map();
+    dirty = new Set();
   const maySave = orca.grantedCapabilities?.includes("secrets:own") === true;
   let client,
     runtime,
     credential,
     ready,
-    retryAt = 0,
-    restoreFailures = 0,
+    offline = false,
+    disposed = false,
+    inventory,
     timer,
     generation = 0,
     saved = false;
+  function isShown(id) {
+    for (const v of visible.values())
+      if (v.until > clock() && (id === undefined || v.ids.has(id))) return true;
+    return false;
+  }
+  const hostRetry = createRetry(clock, setTimer, clearTimer, () => {
+    if (!disposed && !offline && runtime && isShown()) void ensure(runtime);
+  });
   function wake(id) {
+    if (disposed) return;
     dirty.add(id);
     if (timer) return;
     timer = setTimeout(() => {
       timer = undefined;
       const ids = [...dirty];
       dirty.clear();
-      if (ids.length) orca.panels.post("grid.changed", { ids });
+      if (!disposed && ids.length) orca.panels?.post("grid.changed", { ids });
     }, 90);
     timer.unref?.();
   }
@@ -106,23 +188,26 @@ export function createLive(
     const sub = subscriptions.get(id);
     if (!sub) return;
     subscriptions.delete(id);
+    sub.retry.pause();
     sub.dispose?.();
     wake(id);
   }
   function shutdown() {
     generation++;
-    retry.clear();
+    hostRetry.pause();
     for (const id of subscriptions.keys()) stop(id);
     client?.close();
     client = undefined;
     ready = undefined;
   }
   function prune() {
-    const now = Date.now();
-    for (const [id, until] of retry) if (until <= now) retry.delete(id);
+    const now = clock();
     for (const [panel, v] of visible) if (v.until <= now) visible.delete(panel);
-    for (const [id] of subscriptions)
-      if (![...visible.values()].some((v) => v.ids.has(id))) stop(id);
+    for (const id of subscriptions.keys()) if (!isShown(id)) stop(id);
+    if (!visible.size) {
+      hostRetry.pause();
+      if (ready && !client && !configuring && !attempt) shutdown();
+    }
   }
   const cleanup = setInterval(prune, 5000);
   cleanup.unref?.();
@@ -134,9 +219,14 @@ export function createLive(
       !ids.every((id) => typeof id === "string" && /^[\w-]{8,128}$/.test(id))
     )
       throw failure("invalid_params");
-    if (ids.length) visible.set(panel, { ids: new Set(ids), until: Date.now() + 30000 });
+    if (disposed) throw failure("cancelled");
+    // Expire old leases before renewing, including after the Mac wakes.
+    prune();
+    const wasShown = isShown();
+    if (ids.length) visible.set(panel, { ids: new Set(ids), until: clock() + 30000 });
     else visible.delete(panel);
     prune();
+    if (!wasShown && ids.length && !offline) hostRetry.resume();
     return {};
   }
   async function secureStorage() {
@@ -155,9 +245,8 @@ export function createLive(
     return !!(client || credential || saved || (await remembered().catch(() => true)));
   }
   function restoreFailure(code) {
-    const rejected = ["not_permitted", "invalid_params", "conflict"].includes(code);
-    restoreFailures++;
-    retryAt = rejected ? Infinity : clock() + 8000;
+    hostRetry.fail(code, !disposed && !offline && isShown());
+    if (hostRetry.rejected) for (const v of visible.values()) for (const id of v.ids) wake(id);
   }
   async function forget() {
     const removed = await Promise.allSettled([
@@ -196,7 +285,6 @@ export function createLive(
     }
     client = result;
     credential = client.credential;
-    retryAt = 0;
     if (manual && maySave) {
       try {
         const persist = remember && (await secureStorage());
@@ -216,26 +304,25 @@ export function createLive(
     for (const v of visible.values()) for (const id of v.ids) wake(id);
   }
   function ensure(runtimeId, code, remember = false) {
+    if (disposed) throw failure("cancelled");
     if (!runtimeId) throw failure("unavailable");
+    if (inventory && inventory.runtimeId !== runtimeId) throw failure("conflict");
     if (runtimeId !== runtime || code) {
       shutdown();
       runtime = runtimeId;
-      retryAt = 0;
-      restoreFailures = 0;
+      if (code || !hostRetry.rejected) hostRetry.reset();
     }
     if (
       !client &&
       !ready &&
-      clock() >= retryAt &&
-      (credential || code || (maySave && credential === undefined))
+      (credential || code || (maySave && credential === undefined)) &&
+      hostRetry.begin()
     ) {
-      const seq = generation;
+      const seq = ++generation;
       ready = start(runtimeId, code, remember)
         .catch((e) => {
-          if (generation === seq) {
-            if (code) retryAt = clock() + 8000;
-            else restoreFailure(e?.code);
-          }
+          // Pairing tickets are single-use. Only retry a verified runtime credential.
+          if (generation === seq && !code) restoreFailure(e?.code);
           if (code)
             throw failure(
               ["invalid_params", "conflict", "not_permitted"].includes(e?.code)
@@ -249,50 +336,100 @@ export function createLive(
     }
     return ready;
   }
+  const sameTarget = (a, b) =>
+    !!a && !!b && a.sessionId === b.sessionId && a.worktreeId === b.worktreeId;
   function watch(id, target, caller) {
-    if (!target?.runtimeId || !visible.get(caller)?.ids.has(id)) return;
-    if (!client && runtime === target.runtimeId && restoreFailures >= 3) return;
-    void ensure(target.runtimeId);
-    if (!client || retry.get(id) > Date.now()) return;
+    const lease = visible.get(caller);
+    if (
+      disposed ||
+      !target?.runtimeId ||
+      !target.sessionId ||
+      !lease?.ids.has(id) ||
+      lease.until <= clock()
+    )
+      return;
+    if (
+      inventory &&
+      (inventory.runtimeId !== target.runtimeId || !sameTarget(inventory.targets.get(id), target))
+    )
+      return;
     const prior = subscriptions.get(id);
-    if (prior && prior.sessionId === target.sessionId) return prior.page;
+    if (prior && runtime === target.runtimeId && sameTarget(prior, target)) return prior.page;
     stop(id);
-    if (subscriptions.size >= 24) return;
-    const sub = { sessionId: target.sessionId, worktreeId: target.worktreeId, page: null };
-    const decode = createAgentSessionTextAppendReader({});
-    subscriptions.set(id, sub);
-    try {
-      sub.dispose = client.subscribe(target.sessionId, (wire) => {
-        if (subscriptions.get(id) !== sub) return;
-        try {
-          const event = decode(wire);
-          const next = event && mergeEvent(sub.page, event);
-          if (!next) {
-            retry.set(id, Date.now() + 8000);
-            stop(id);
-            return;
+    if (offline) return;
+    void ensure(target.runtimeId);
+    if (!client || subscriptions.size >= 24) return;
+    const owner = client;
+    const sub = {
+      sessionId: target.sessionId,
+      worktreeId: target.worktreeId,
+      page: null,
+      stream: 0,
+      retry: createRetry(clock, setTimer, clearTimer, subscribe),
+    };
+    const current = () => !disposed && subscriptions.get(id) === sub && client === owner;
+    function subscribe() {
+      if (!current() || !isShown(id) || offline || !sub.retry.begin()) return;
+      const stream = ++sub.stream;
+      const decode = createAgentSessionTextAppendReader({});
+      function lost(reason) {
+        if (!current() || sub.stream !== stream) return;
+        sub.stream++;
+        sub.dispose?.();
+        sub.dispose = undefined;
+        sub.page = null;
+        sub.retry.fail(reason, !offline && isShown(id));
+        wake(id);
+      }
+      try {
+        const dispose = owner.subscribe(target.sessionId, (wire) => {
+          if (!current() || sub.stream !== stream) return;
+          try {
+            const event = decode(wire);
+            const next =
+              event && event.sessionId === target.sessionId && mergeEvent(sub.page, event);
+            if (!next) return lost();
+            sub.page = next;
+            hostRetry.delivered();
+            sub.retry.delivered();
+            wake(id);
+          } catch {
+            lost();
           }
-          sub.page = next;
-          restoreFailures = 0;
-          wake(id);
-        } catch {
-          retry.set(id, Date.now() + 8000);
-          stop(id);
-        }
-      });
-    } catch {
-      retry.set(id, Date.now() + 8000);
-      stop(id);
+        });
+        if (current() && sub.stream === stream) sub.dispose = dispose;
+        else dispose?.();
+      } catch (error) {
+        lost(error?.code);
+      }
     }
+    subscriptions.set(id, sub);
+    subscribe();
+    return sub.page;
   }
   function reconcile(runtimeId, targets) {
+    if (disposed) return;
     if (attempt && runtimeId !== attempt.runtimeId) attempt.controller.abort();
-    if (runtime && runtimeId !== runtime) shutdown();
-    for (const [id, sub] of subscriptions) {
-      const current = targets.get(id);
-      if (!current || current.sessionId !== sub.sessionId || current.worktreeId !== sub.worktreeId)
-        stop(id);
+    inventory = { runtimeId, targets };
+    const back = offline;
+    offline = false;
+    if (runtime && runtimeId !== runtime) {
+      shutdown();
+      runtime = runtimeId;
+      if (!hostRetry.rejected) hostRetry.reset();
+      if (runtime && isShown()) void ensure(runtime);
     }
+    for (const [id, sub] of subscriptions) {
+      if (!sameTarget(targets.get(id), sub)) stop(id);
+      else if (back) sub.retry.resume();
+    }
+    if (back && isShown()) hostRetry.resume();
+  }
+  function hostUnavailable() {
+    if (disposed) return;
+    offline = true;
+    hostRetry.pause();
+    for (const sub of subscriptions.values()) sub.retry.pause();
   }
   let configuring = false,
     attempt,
@@ -310,6 +447,7 @@ export function createLive(
       issue = "already_linked";
       return;
     }
+    if (disposed || runtime !== runtimeId) throw failure("cancelled");
     issue = undefined;
     const controller = new AbortController();
     attempt = { runtimeId, controller };
@@ -327,6 +465,7 @@ export function createLive(
       });
   }
   async function configure(input, runtimeId) {
+    if (disposed) throw failure("cancelled");
     if (configuring) throw failure("conflict");
     configuring = true;
     try {
@@ -344,6 +483,7 @@ export function createLive(
     } else if (input?.action === "disconnect") {
       issue = undefined;
       shutdown();
+      hostRetry.reset();
       credential = null;
       await forget();
       await welcome.finish().catch(() => {});
@@ -361,7 +501,12 @@ export function createLive(
     else if (!attempt && !client && runtimeId) await ensure(runtimeId);
     const canSave = await secureStorage();
     const hasConnection = await configured();
-    const problem = hasConnection && !client ? "restore_failed" : issue;
+    const problem =
+      hasConnection && !client
+        ? hostRetry.pending && isShown()
+          ? "reconnecting"
+          : "restore_failed"
+        : issue;
     return {
       connected: !!client,
       saved,
@@ -376,8 +521,13 @@ export function createLive(
     welcome: welcome.request,
     watch,
     reconcile,
+    offline: hostUnavailable,
     configure,
     dispose: () => {
+      disposed = true;
+      visible.clear();
+      dirty.clear();
+      inventory = undefined;
       attempt?.controller.abort();
       clearInterval(cleanup);
       shutdown();

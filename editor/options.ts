@@ -2,6 +2,9 @@ import { glyph } from "./glyph";
 import { element as el } from "./markdown";
 import { button, icon } from "./view";
 
+type OptionKey = "model" | "effort" | "serviceTier" | "fastMode";
+type SpeedChoice = { value: string; label: string };
+
 export type SessionOptions = {
   version: string;
   agent: string;
@@ -9,6 +12,14 @@ export type SessionOptions = {
   effort?: string;
   permission?: string;
   permissionSource?: string;
+  interactionMode?: "plan" | "default";
+  accountControls?: boolean;
+  speed?: {
+    key: "serviceTier" | "fastMode";
+    choices: SpeedChoice[];
+    value?: string;
+    cooldown?: boolean;
+  };
   models: {
     id: string;
     label: string;
@@ -55,13 +66,104 @@ const modes = new Map([
   ],
   ["auto", ["대신 승인", shield + " M8 12l3 3 5-6"]],
   ["full-access", ["전체 액세스", shield + " M12 8v4m0 4h.01"]],
+  ["plan", ["계획 모드", "M9 6h12M9 12h12M9 18h12M3 6h1M3 12h1M3 18h1"]],
+  ["read-only", ["읽기 전용", shield]],
 ]);
 function effortLabel(value: string, label?: string) {
   return levels.get(value.toLowerCase()) ?? (label || value);
 }
 
+function permissionSummary(options: SessionOptions) {
+  switch (options.permission) {
+    case "ask":
+      return "미리 허용된 작업 외에는 실행 전에 승인을 요청합니다.";
+    case "accept-edits":
+      return "파일 편집은 허용하고 그 밖의 작업은 승인을 요청합니다.";
+    case "auto":
+      return "에이전트가 승인 요청을 검토합니다.";
+    case "full-access":
+      return "파일 편집과 명령 실행에 별도 승인을 요청하지 않습니다.";
+    default:
+      return "";
+  }
+}
+
+const bolt = "M13 2 3 14h8l-1 8 11-13h-9z";
+const fast = (choice: SpeedChoice) =>
+  choice.value.toLowerCase() === "fast" || choice.label.toLowerCase() === "fast";
+const speedLabel = (choice: SpeedChoice) =>
+  choice.label === "Standard" ? "표준" : fast(choice) ? "빠름" : choice.label;
+
+function speedControl(
+  speed: NonNullable<SessionOptions["speed"]>,
+  apply: (key: OptionKey, value: string) => void,
+  enabled: boolean,
+  place: () => void,
+) {
+  const [standard, first, ...rest] = speed.choices;
+  if (!rest.length && fast(first)) {
+    const active = speed.value === first.value;
+    const chip = button("빠른 모드", "option-speed");
+    chip.replaceChildren(glyph(bolt), el("span", "", "빠름"));
+    chip.setAttribute("aria-pressed", String(active));
+    chip.disabled = !enabled;
+    chip.title = speed.cooldown
+      ? "빠른 모드 대기 중"
+      : active
+        ? "표준 속도로 변경"
+        : "빠른 모드 사용";
+    chip.onclick = (e) => {
+      if (e.isTrusted) apply(speed.key, active ? standard.value : first.value);
+    };
+    return chip;
+  }
+  const selected = speed.choices.find((choice) => choice.value === speed.value);
+  const name = selected ? speedLabel(selected) : "속도";
+  const chip = button("속도 · " + name, "option-speed");
+  chip.replaceChildren(el("span", "clip", name), icon("swap"));
+  chip.disabled = !enabled;
+  chip.setAttribute("aria-expanded", "false");
+  const list = el("div", "option-tiers");
+  list.setAttribute("role", "radiogroup");
+  list.setAttribute("aria-label", "속도");
+  const rows = speed.choices.map((choice, i) => {
+    const row = button(speedLabel(choice), "option-tier");
+    row.setAttribute("role", "radio");
+    row.setAttribute("aria-checked", String(choice === selected));
+    if (choice === selected) row.append(glyph("M20 6 9 17l-5-5"));
+    row.onclick = (e) => {
+      if (e.isTrusted) apply(speed.key, choice.value);
+    };
+    row.onkeydown = (e) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        e.preventDefault();
+        list.remove();
+        chip.setAttribute("aria-expanded", "false");
+        place();
+        chip.focus();
+      } else if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+        e.preventDefault();
+        rows[(i + rows.length + (e.key === "ArrowUp" ? -1 : 1)) % rows.length].focus();
+      }
+    };
+    list.append(row);
+    return row;
+  });
+  chip.onclick = (e) => {
+    if (!e.isTrusted) return;
+    if (list.isConnected) list.remove();
+    else chip.parentElement?.after(list);
+    chip.setAttribute("aria-expanded", String(list.isConnected));
+    place();
+    if (list.isConnected)
+      (rows.find((r) => r.getAttribute("aria-checked") === "true") ?? rows[0]).focus();
+  };
+  return chip;
+}
+
 export function createOptions(
-  change: (key: "model" | "effort", value: string, version: string) => Promise<void>,
+  change: (key: OptionKey, value: string, version: string) => Promise<void>,
   reveal: () => Promise<void>,
 ) {
   const permission = button("권한", "permission-trigger");
@@ -104,12 +206,15 @@ export function createOptions(
       label.append(glyph(agent === "codex" ? codex : claude, "option-provider " + agent));
     label.append(el("span", "clip model-name", name));
     if (effort) label.append(el("span", "model-effort", effort));
+    const speed = data.speed?.choices.find((c) => c.value === data?.speed?.value);
+    if (speed && fast(speed)) label.append(glyph(bolt));
     label.append(icon("swap"));
-    model.title = [agentName, name, effort].filter(Boolean).join(" · ");
+    model.title = [agentName, name, effort, speed && speedLabel(speed)].filter(Boolean).join(" · ");
     if (data.fallbackModel && data.model && data.fallbackModel !== data.model)
       model.title += "\n선택한 모델 · " + data.model;
     if (data.reportedEffort && data.reportedEffort !== data.effort)
       model.title += "\n실행 중인 추론 수준 · " + effortLabel(data.reportedEffort);
+    if (data.interactionMode === "plan") model.title += "\n계획 모드";
     model.setAttribute("aria-label", "모델 및 추론 수준 · " + model.title);
     model.replaceChildren(label, glyph(sliders, "compact-options"));
   }
@@ -154,7 +259,7 @@ export function createOptions(
       } catch {
         if (!signal.aborted) {
           notice.textContent =
-            kind === "model"
+            fn !== reveal
               ? "모델 설정을 변경하지 못했어요. 다시 확인해 주세요."
               : "원본 채팅을 열 수 없어요.";
           refresh();
@@ -172,21 +277,31 @@ export function createOptions(
       const active =
         current.models.find((m) => m.id === current.fallbackModel) ??
         current.models.find((m) => m.id === current.model);
-      const apply = (key: "model" | "effort", value: string) => {
+      const apply = (key: OptionKey, value: string) => {
         if (!writable || pending || disposed || data?.version !== version) return;
-        if (value === (key === "model" ? active?.id : current.effort)) return close();
+        if (
+          value ===
+          (key === "model" ? active?.id : key === "effort" ? current.effort : current.speed?.value)
+        )
+          return close();
         void run(() => change(key, value, version));
       };
-      if (kind === "permission") {
-        const [title, hint] = permission.title.split("\n");
-        const go = button("원본 채팅 열기", "option-reveal");
+      function revealButton(label: string) {
+        const go = button(label, "option-reveal");
         go.disabled = !revealable;
         go.onclick = (e) => {
           if (e.isTrusted && revealable) void run(reveal);
         };
+        go.append(glyph("M14 3h7v7m0-7L10 14m0-9H4v16h15v-7"));
+        return go;
+      }
+      if (kind === "permission") {
+        const [title, hint] = permission.title.split("\n");
+        const go = revealButton("원본 채팅 열기");
         pop.replaceChildren(
           el("strong", "option-title", title),
-          el("p", "", hint + " 권한은 원본 채팅에서 변경할 수 있어요."),
+          el("p", "", [hint, permissionSummary(current)].filter(Boolean).join(" ")),
+          el("p", "", "권한 변경과 도구 승인은 원본 채팅에서 진행하세요."),
           go,
           notice,
         );
@@ -283,38 +398,53 @@ export function createOptions(
         return i < 0 ? order.length : i;
       };
       stops.sort((a, b) => rank(a.value) - rank(b.value));
-      if (stops.length) {
-        const line = el("label", "option-level");
-        const output = el("span");
-        const range = el("input");
-        range.type = "range";
-        range.min = "0";
-        range.max = String(stops.length - 1);
-        range.disabled = !writable || stops.length === 1 || active?.id !== current.model;
-        range.setAttribute("aria-label", "추론 수준");
-        const selected = stops.findIndex(
-          (s) => s.value === (current.effort ?? active?.defaultEffort),
-        );
-        range.value = String(Math.max(0, selected));
-        const preview = (index: number) => {
-          const stop = stops[index];
-          output.textContent = stop ? effortLabel(stop.value, stop.label) : "기본";
-          range.setAttribute("aria-valuetext", output.textContent);
-          range.style.setProperty(
-            "--progress",
-            (Math.max(0, index) / Math.max(1, stops.length - 1)) * 100 + "%",
+      if (stops.length || current.speed) {
+        const line = el("div", "option-level");
+        if (stops.length) {
+          const output = el("span");
+          const range = el("input");
+          range.type = "range";
+          range.min = "0";
+          range.max = String(stops.length - 1);
+          range.disabled = !writable || stops.length === 1 || active?.id !== current.model;
+          range.setAttribute("aria-label", "추론 수준");
+          const selected = stops.findIndex(
+            (s) => s.value === (current.effort ?? active?.defaultEffort),
           );
-        };
-        preview(selected);
-        range.oninput = () => preview(Number(range.value));
-        range.onchange = (e) => {
-          if (e.isTrusted) apply("effort", stops[Number(range.value)].value);
-        };
-        line.append(el("span", "", "추론 수준"), output, range);
+          range.value = String(Math.max(0, selected));
+          const preview = (index: number) => {
+            const stop = stops[index];
+            output.textContent = stop ? effortLabel(stop.value, stop.label) : "기본";
+            range.setAttribute("aria-valuetext", output.textContent);
+            range.style.setProperty(
+              "--progress",
+              (Math.max(0, index) / Math.max(1, stops.length - 1)) * 100 + "%",
+            );
+          };
+          preview(selected);
+          range.oninput = () => preview(Number(range.value));
+          range.onchange = (e) => {
+            if (e.isTrusted) apply("effort", stops[Number(range.value)].value);
+          };
+          line.append(el("span", "", "추론 수준"), output, range);
+        }
+        if (current.speed) {
+          if (!stops.length) line.append(el("span", "option-speed-label", "속도"));
+          line.append(speedControl(current.speed, apply, writable, place));
+        }
         pop.append(line);
       }
       if (!writable)
         pop.append(el("div", "option-description", "현재 모델 설정을 변경할 수 없습니다."));
+      if (current.accountControls || !rows.length) {
+        pop.append(
+          revealButton(
+            current.accountControls
+              ? "계정 및 사용량 · 원본 채팅 열기"
+              : "로그인 및 모델 확인 · 원본 채팅 열기",
+          ),
+        );
+      }
       pop.append(notice);
       empty.hidden = rows.length > 0;
       place();
@@ -374,7 +504,7 @@ export function createOptions(
     disposed = true;
     menu?.close(false);
   }
-  return { permission, model, update, dispose };
+  return { permission, model, update, dispose, openModel: () => open(model) };
 }
 
 export const optionsCss = `
@@ -404,18 +534,29 @@ export const optionsCss = `
 .option-model[aria-selected=true]{background:var(--hover);box-shadow:inset 0 0 0 1px color-mix(in srgb,currentColor 10%,transparent)}
 .option-model[aria-current=true] svg{width:14px;height:14px}
 .option-level{border-top:1px solid var(--line);font-size:12px;font-weight:500}
+.option-speed-label{margin-right:auto}
+.option-speed{height:24px;min-width:0;max-width:40%;border-radius:6px;padding:2px 6px;color:var(--fg);font:inherit;border:1px solid var(--line);background:var(--bg);cursor:pointer;text-overflow:ellipsis}
+.option-speed:focus-visible{outline:1px solid var(--accent)}
+.option-speed[aria-pressed=true]{background:var(--hover);border-color:var(--muted)}
+.option-speed svg{width:12px;height:12px}
 .option-level input{width:0;min-width:40px;flex:1;cursor:pointer;appearance:none;height:28px;touch-action:none;margin:0}
+.option-tiers{overflow:auto;max-height:140px;flex:none;padding:4px;border-top:1px solid var(--line);scrollbar-width:thin}
+.option-tier{width:100%;min-height:30px;padding:6px 8px;justify-content:space-between;text-align:left;white-space:normal;overflow-wrap:anywhere}
+.option-tier[aria-checked=true]{background:var(--hover)}
+.option-tier svg{width:14px;height:14px}
 .option-level input::-webkit-slider-runnable-track{height:16px;border-radius:9px;background:linear-gradient(to right,var(--accent) var(--progress),color-mix(in srgb,var(--accent) 20%,transparent) var(--progress))}
 .option-level input::-webkit-slider-thumb{appearance:none;border-radius:50%;background:var(--orca-primary-foreground,var(--bg));width:22px;height:22px;margin-top:-3px;border:1px solid color-mix(in srgb,var(--accent) 40%,transparent);box-shadow:0 1px 3px #0002}
 .session-options[aria-busy=true] :is(.option-models,.option-level,.option-reveal){pointer-events:none;opacity:.55}
 .option-level input:focus-visible{outline:1px solid var(--accent);outline-offset:2px}
 .option-level input:disabled{opacity:.5;cursor:default}
-.option-level span:nth-child(2){min-width:48px;max-width:28%;text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.option-level>span:nth-child(2){min-width:48px;max-width:28%;text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .permission-options{width:min(278px,calc(100vw - 12px));padding:10px;gap:6px}
 .permission-options p,.option-description,.option-notice{margin:0;font-size:12px;color:var(--muted);white-space:normal;overflow-wrap:anywhere}
 .permission-options p,.option-title{padding:1px 5px}
 .option-description,.option-notice{padding:8px 12px}
 .option-notice{color:var(--danger)}
 .option-notice:empty{display:none}
-.option-reveal{justify-content:start;min-height:29px}
+.option-reveal{justify-content:space-between;min-height:29px;white-space:normal;text-align:left}
+.option-reveal svg{height:13px;width:13px;color:var(--muted)}
+.model-options .option-reveal{padding:6px 12px;min-height:34px;border-top:1px solid var(--line);border-radius:0;color:var(--muted);font-size:12px}
 `;

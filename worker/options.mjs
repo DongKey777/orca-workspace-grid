@@ -34,6 +34,51 @@ function choices(rows, key) {
   return [...unique.values()];
 }
 
+// A provider tier is a model-specific ID, not a translated label. Some agents
+// instead expose a boolean Fast toggle through the string-valued setOption RPC.
+function speedControl(raw, view) {
+  const { current, listedModelIds } = raw;
+  if (
+    !view.models.length ||
+    !view.model ||
+    (view.fallbackModel && view.fallbackModel !== view.model)
+  )
+    return;
+  const listed = (row) =>
+    valid(row?.id) &&
+    (listedModelIds === undefined ||
+      (Array.isArray(listedModelIds) && listedModelIds.includes(row.id)));
+  const model =
+    raw.models.find((m) => listed(m) && m.id === view.model) ??
+    raw.models.find((m) => listed(m) && m.id !== "default" && m.resolvedModel === view.model);
+  if (!model) return;
+  if (Array.isArray(model.serviceTiers) && model.serviceTiers.length) {
+    const tiers = choices(model.serviceTiers, "value").filter((t) => t.value !== "default");
+    if (!tiers.length) return;
+    return {
+      key: "serviceTier",
+      choices: [{ value: "default", label: "Standard" }, ...tiers],
+      ...(valid(current.serviceTier, 64) ? { value: current.serviceTier } : {}),
+    };
+  }
+  if (raw.fastModeSupport?.supported !== true || model.supportsFastMode !== true) return;
+  return {
+    key: "fastMode",
+    choices: [
+      { value: "false", label: "Standard" },
+      { value: "true", label: "Fast" },
+    ],
+    value: String(
+      typeof current.fastMode === "boolean" ? current.fastMode : model.defaultFastMode === true,
+    ),
+    ...(current.fastModeState === "cooldown" ? { cooldown: true } : {}),
+  };
+}
+
+function selected(view, key) {
+  return view.speed?.key === key ? view.speed.value : view[key];
+}
+
 function project(target, raw) {
   const current = raw?.current;
   if (
@@ -57,6 +102,16 @@ function project(target, raw) {
         ? current.reportedPermissionMode
         : current.permissionMode;
   }
+  if (current.interactionMode === "plan" || current.interactionMode === "default")
+    view.interactionMode = current.interactionMode;
+  const speed = speedControl(raw, view);
+  if (speed) view.speed = speed;
+  if (
+    raw.accountUsage === true ||
+    raw.canSwitchAccount === true ||
+    raw.canSwitchAntigravityAccount === true
+  )
+    view.accountControls = true;
   if (Buffer.byteLength(JSON.stringify(view)) > 800000) refuse("too_large");
   return view;
 }
@@ -97,7 +152,7 @@ export function createOptions(call, targetFor) {
       id.startsWith("term_") ||
       Object.keys(input).some((k) => !allowed.includes(k)) ||
       (set &&
-        ((key !== "model" && key !== "effort") ||
+        (!["model", "effort", "serviceTier", "fastMode"].includes(key) ||
           !valid(value, key === "model" ? 256 : 64) ||
           typeof version !== "string" ||
           !/^[a-f0-9]{64}$/.test(version)))
@@ -151,9 +206,12 @@ export function createOptions(call, targetFor) {
       const supported =
         key === "model"
           ? view.models.some((m) => m.id === value)
-          : view.models.find((m) => m.id === view.model)?.efforts.some((e) => e.value === value);
+          : key === "effort"
+            ? view.models.find((m) => m.id === view.model)?.efforts.some((e) => e.value === value)
+            : view.speed?.key === key &&
+              view.speed.choices.some((choice) => choice.value === value);
       if (!supported) refuse("not_permitted");
-      if (view[key] === value) return view;
+      if (selected(view, key) === value) return view;
       const method = "agentSession.setOption";
       const fields = { key, value };
       const envelope = {
@@ -167,7 +225,7 @@ export function createOptions(call, targetFor) {
         refuse("action_failed");
       check(signal);
       const after = await read(target, owner, signal);
-      if (after.fence !== before.fence || after.view[key] !== value) refuse("conflict");
+      if (after.fence !== before.fence || selected(after.view, key) !== value) refuse("conflict");
       return after.view;
     } finally {
       writes.delete(owner);
