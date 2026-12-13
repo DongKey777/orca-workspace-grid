@@ -44,7 +44,9 @@ export function fileHref(raw: string, source: "link" | "code" | "prose" | "tool"
 
 export function openFileError(error: unknown) {
   const { message, code } = (error ?? {}) as { message?: string; code?: string };
-  if (message === "file_outside") return "이 채팅의 작업 공간 안에 있는 파일만 열 수 있어요.";
+  if (message === "file_unregistered")
+    return "파일이 있는 폴더를 Orca 작업 공간에 추가한 뒤 다시 열어 주세요.";
+  if (message === "file_outside") return "이 채팅의 작업 공간 밖에 있는 파일이에요.";
   if (message === "file_missing") return "파일을 찾을 수 없어요. 경로를 확인하세요.";
   if (message === "file_unsupported") return "이 파일은 선택한 앱으로 열 수 없어요.";
   if (code === "rate_limited") return "요청이 많아요. 잠시 후 파일을 다시 열어 주세요.";

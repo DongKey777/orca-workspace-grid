@@ -207,7 +207,45 @@ export async function fileSystemAction(path, destination, signal, launch = launc
   return { opened: true };
 }
 
-async function resolveChatFile({ id, scope, href }, signal, targetFor, native, cli) {
+// A changed document can belong to a different registered workspace. A
+// containing workspace only determines routing; it never grants access itself.
+async function changedOwner(path, cli, signal) {
+  const list = await cli(["worktree", "list"], signal);
+  const owners = (list?.worktrees ?? []).filter(
+    (tree) =>
+      typeof tree?.id === "string" &&
+      tree.id &&
+      !unsafe.test(tree.id) &&
+      typeof tree.path === "string" &&
+      isAbsolute(tree.path) &&
+      !unsafe.test(tree.path) &&
+      tree.hostId === "local" &&
+      !tree.isArchived &&
+      !tree.runtimeOwnerEnvironmentId &&
+      inside(tree.path, path),
+  );
+  owners.sort(
+    (a, b) =>
+      b.path.length - a.path.length || a.id.length - b.id.length || a.id.localeCompare(b.id),
+  );
+  const owner = owners[0];
+  if (!owner) refuse("not_permitted", "file_unregistered");
+  check(signal);
+  const { worktree } = await cli(["worktree", "show", "--worktree", "id:" + owner.id], signal);
+  const selector = selectorFor(worktree, owner.id);
+  if (worktree.isArchived || resolve(worktree.path).normalize() !== resolve(owner.path).normalize())
+    refuse("conflict");
+  const result = await localFile(worktree.path, path);
+  if (!result.direct || bundle.test(result.file)) refuse("not_permitted", "file_outside");
+  const stat = await lstat(result.file).catch(fileError);
+  if (!stat.isFile() || stat.nlink !== 1 || stat.mode & 0o111)
+    refuse("not_permitted", "file_unsupported");
+  return { ...result, selector, worktreeId: owner.id, external: true };
+}
+
+async function resolveChatFile(input, signal, targetFor, native, cli, caller, changes) {
+  const { id, scope, href } = input;
+  if (input.fromChange !== undefined && input.fromChange !== true) refuse("invalid_params");
   check(signal);
   if (typeof scope !== "string" || !/^[a-f0-9]{64}$/.test(scope)) refuse("invalid_params");
   const { path, line, column } = parseFileLink(href);
@@ -235,17 +273,39 @@ async function resolveChatFile({ id, scope, href }, signal, targetFor, native, c
   const shown = await cli(["worktree", "show", "--worktree", "id:" + worktreeId], signal);
   const selector = selectorFor(shown?.worktree, worktreeId);
   check(signal);
-  const local = await localFile(shown.worktree.path, path);
+  let local;
+  try {
+    local = await localFile(shown.worktree.path, path);
+  } catch (error) {
+    // Only a direct, exact change path can leave this root. Never retry a
+    // workspace symlink, an encoded alias or a link from document content.
+    if (
+      error.message !== "file_outside" ||
+      !isAbsolute(path) ||
+      path !== href ||
+      resolve(path) !== path ||
+      inside(shown.worktree.path, path) ||
+      !documents.has(extname(path).toLowerCase()) ||
+      !(await changes?.verify(caller, input, target, signal))
+    )
+      throw error;
+    check(signal);
+    const owner = await changedOwner(path, cli, signal);
+    check(signal);
+    return { ...owner, runtimeId, line, column };
+  }
   return { ...local, selector, runtimeId, line, column, worktreeId };
 }
 
-export async function readChatSide(input, signal, targetFor, native, cli, caller) {
+export async function readChatSide(input, signal, targetFor, native, cli, caller, changes) {
   const { file, name, direct, selector, runtimeId, line, column, root } = await resolveChatFile(
     input,
     signal,
     targetFor,
     native,
     cli,
+    caller,
+    changes,
   );
   if (unsafe.test(file)) refuse("invalid_params");
   const target = {
@@ -271,7 +331,7 @@ export async function openChatFile(
   targetFor,
   native,
   cli,
-  { gridWorkspace, launch = launchMacFile, caller } = {},
+  { gridWorkspace, launch = launchMacFile, caller, changes } = {},
 ) {
   const { destination = "editor" } = input;
   if (destination === "side" || destination === "head") {
@@ -282,6 +342,7 @@ export async function openChatFile(
       native,
       cli,
       caller,
+      changes,
     );
     if (destination === "side") return preview;
     if (!direct || preview.kind !== "text") return { head: "unavailable" };
@@ -290,13 +351,22 @@ export async function openChatFile(
   if (!["editor", "system", "finder", "browser", "info"].includes(destination))
     refuse("invalid_params");
   const source = destination === "browser" ? await gridWorkspace?.() : undefined;
-  const { name, file, selector, line, column, worktreeId } = await resolveChatFile(
+  const { name, file, selector, line, column, worktreeId, external } = await resolveChatFile(
     input,
     signal,
     targetFor,
     native,
     cli,
+    caller,
+    changes,
   );
+  if (external) {
+    // Info, Finder and browser launches must respect the same private file
+    // checks as the side editor. Never execute scripts to produce a preview.
+    const { preview } = await readSideFile({ path: file, relative: name }, signal).catch(fileError);
+    if (preview.kind === "unsupported" && !preview.pdf) refuse("not_permitted", "file_unsupported");
+    check(signal);
+  }
   if (destination !== "browser" && destination !== "editor")
     return fileSystemAction(file, destination, signal, launch);
   const { html } = await fileSystemAction(file, "info", signal);

@@ -1,3 +1,4 @@
+import { createChangedAccess } from "./changed-access.mjs";
 import { createFind } from "./find.mjs";
 import { createSessionActions } from "./session-actions.mjs";
 import { setTimeout as waitForHost } from "node:timers/promises";
@@ -348,16 +349,27 @@ export function createGrid(run, native, live, cli, gridWorkspace, storage, openW
   const previews = createPreviews(native, targetFor);
   const pages = createOlder(native, targetFor);
   const checkLive = liveContext(native);
-  const save = createFileSaves(targetFor, native, cli);
+  const changes = createChangedAccess(native);
+  const save = createFileSaves(targetFor, native, cli, changes);
   async function saveFile(input, signal, caller) {
-    validate(input, ["id", "scope", "href", "revision", "nonce", "offset", "size", "content"]);
+    validate(input, [
+      "id",
+      "scope",
+      "href",
+      "fromChange",
+      "revision",
+      "nonce",
+      "offset",
+      "size",
+      "content",
+    ]);
     check(signal);
     return save(input, signal, caller);
   }
   async function openFile(input, signal, caller) {
-    validate(input, ["id", "scope", "href", "destination"]);
+    validate(input, ["id", "scope", "href", "fromChange", "destination"]);
     check(signal);
-    return openChatFile(input, signal, targetFor, native, cli, { gridWorkspace, caller });
+    return openChatFile(input, signal, targetFor, native, cli, { gridWorkspace, caller, changes });
   }
   async function reveal(input, signal) {
     validate(input, ["id", "key"]);
@@ -465,6 +477,7 @@ export function createGrid(run, native, live, cli, gridWorkspace, storage, openW
         : undefined;
     images.grant(caller, data, earlier);
     details.grant(caller, data, earlier);
+    if (target) changes.grant(caller, data);
     previews.grant(caller, data, earlier);
     if (earlier)
       return { id: data.id, entries: data.entries, scope: data.scope, ...(older ? { older } : {}) };

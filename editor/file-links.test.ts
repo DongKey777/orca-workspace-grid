@@ -46,6 +46,10 @@ test("unsafe and ambiguous links stay inert in the editor", () => {
       assert.equal(fileHref(raw, kind), undefined, raw);
   }
   assert.match(openFileError({ code: "not_permitted", message: "file_outside" }), /작업 공간/);
+  assert.match(
+    openFileError({ code: "not_permitted", message: "file_unregistered" }),
+    /작업 공간에 추가/,
+  );
   assert.match(openFileError({ code: "action_failed", message: "file_missing" }), /찾을 수/);
 });
 

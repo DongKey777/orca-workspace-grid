@@ -31,6 +31,23 @@ test("resolve links from the open document within the original worktree", () => 
     assert.equal(documentLink(source, "docs/files.md", bad), undefined);
   assert.equal(documentLink({ key: "stored", name: "docs.md" }, "docs.md", "other.txt"), undefined);
 });
+test("links and inline images never inherit the changed-file origin", () => {
+  const parent = { ...source, href: "/other/면접 자료/초안.md", fromChange: true as const };
+  for (const [href, resolved] of [
+    ["sample.png", "/other/면접 자료/sample.png"],
+    ["../guide.md", "/other/guide.md"],
+    ["/other/면접 자료/초안.md", parent.href],
+    ["file:///other/notes.md", "file:///other/notes.md"],
+  ]) {
+    assert.deepEqual(documentLink(parent, "면접 자료/초안.md", href), {
+      id: parent.id,
+      scope: parent.scope,
+      href: resolved,
+    });
+  }
+  assert.equal(documentLink(parent, "면접 자료/초안.md", "../../secret.md"), undefined);
+});
+
 test("preview titles keep names and strip navigation suffixes", () => {
   assert.equal(fileName({ ...source, href: "./example%20name.ts:7:4" }), "example name.ts");
   assert.equal(fileName({ ...source, href: "file:///example/한글.md#L3C2" }), "한글.md");

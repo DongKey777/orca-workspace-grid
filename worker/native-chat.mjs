@@ -67,7 +67,7 @@ function filePath(path) {
   );
 }
 
-function changedFiles(paths, patch) {
+export function changedFiles(paths, patch) {
   const deleted = new Set();
   if (typeof patch === "string") {
     for (const match of patch.matchAll(/^--- (.+)\r?\n\+\+\+ \/dev\/null\s*$/gm)) {

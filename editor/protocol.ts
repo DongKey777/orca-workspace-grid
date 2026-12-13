@@ -89,6 +89,7 @@ declare module "orca" {
         id: string;
         scope: string;
         href: string;
+        fromChange?: true;
         revision: string;
         nonce: string;
         size: number;
@@ -102,6 +103,7 @@ declare module "orca" {
         id: string;
         scope: string;
         href: string;
+        fromChange?: true;
         destination: FileDestination | "info" | "side" | "head";
       };
       output:
@@ -235,14 +237,14 @@ export function describeError(e: unknown) {
 }
 export const statusLabel = (s: string) =>
   (
-    {
+    ({
       working: "작업 중",
       blocked: "확인 필요",
       waiting: "응답 대기",
       done: "완료",
       failed: "실패",
       idle: "대기",
-    } as Record<string, string>
+    }) as Record<string, string>
   )[s] || "상태 확인 중";
 export function recent(sessions: Session[], slots: readonly (string | null)[]) {
   const selected = new Set(slots);

@@ -214,6 +214,61 @@ function mockOrca({ saved, remembered, backups }) {
   };
 }
 
+async function changedFileOrigins(page) {
+  const path = "/other/면접 자료/설계 사례.md";
+  const demo = "/other/면접 자료/데모.html";
+  await page.evaluate(
+    ({ path, demo }) => {
+      const request = orca.plugin.request;
+      testGrid.calls = [];
+      orca.plugin.request = async (method, a) => {
+        if (method === "grid.openFile") testGrid.calls.push(a);
+        return request(method, a);
+      };
+      testGrid.timeline = {
+        version: "changed-files",
+        state: "done",
+        entries: [
+          {
+            kind: "tool",
+            name: "Diff",
+            state: "completed",
+            changed: [path, demo].map((file) => ({ path: file, deleted: false })),
+          },
+          { kind: "message", role: "assistant", text: "[일반 링크](/other/demo.html)" },
+        ],
+      };
+      testGrid.changed({ ids: [testGrid.liveId] });
+    },
+    { path, demo },
+  );
+  const pane = page.locator('[data-slot="0"]');
+  const markdown = pane
+    .locator(".changed-files button.file-row")
+    .filter({ hasText: "설계 사례.md" });
+  await markdown.waitFor();
+  await markdown.evaluate((node) => node.click());
+  assert.deepEqual(await page.evaluate(() => testGrid.calls), []);
+  await markdown.click();
+  await page.locator(".file-pane .side-markdown h1").waitFor();
+  await pane.locator(".changed-files button.file-row").filter({ hasText: "데모.html" }).click();
+  await markdown.click({ button: "right" });
+  await page.locator('[data-link-action-popover] [data-destination="finder"]').click();
+  await pane.getByText("일반 링크", { exact: true }).click({ modifiers: ["Meta"] });
+  const calls = await page.evaluate(() => testGrid.calls);
+  assert.deepEqual(
+    calls.map((a) => [a.destination, a.href, a.fromChange]),
+    [
+      ["side", path, true],
+      ["browser", demo, true],
+      ["info", path, true],
+      ["finder", path, true],
+      ["browser", "/other/demo.html", undefined],
+    ],
+  );
+  console.log("PASS changed-file clicks and menu actions stay distinct from plain links");
+}
+
 async function workerCounts(page) {
   const pane = page.locator('[data-slot="0"]');
   const group = pane.locator(".agent-cluster");
@@ -733,6 +788,7 @@ async function run() {
     console.log("PASS direct reply append without reread and recovery on a skipped revision");
     await mixedTimeline(page);
     await workerCounts(page);
+    await changedFileOrigins(page);
     await mount();
     await at(".stream-later").click();
     await at(".recent:visible").first().click();

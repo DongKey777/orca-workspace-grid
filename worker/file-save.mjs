@@ -37,7 +37,7 @@ function encodeEdit(bytes, disk, preview) {
   return content;
 }
 
-export function createFileSaves(targetFor, native, cli) {
+export function createFileSaves(targetFor, native, cli, changes) {
   const partial = new Map();
   const writing = new Set();
 
@@ -73,7 +73,7 @@ export function createFileSaves(targetFor, native, cli) {
     )
       fail("invalid_params");
     const key = JSON.stringify([caller, nonce]);
-    const identity = JSON.stringify([input.id, scope, href, revision, size]);
+    const identity = JSON.stringify([input.id, scope, href, input.fromChange, revision, size]);
     let state = partial.get(key);
     if (!state) {
       if (offset !== 0) fail("conflict");
@@ -98,7 +98,7 @@ export function createFileSaves(targetFor, native, cli) {
     const bytes = receive(input, caller);
     if (typeof bytes === "number") return { received: bytes };
     const inspect = () =>
-      readChatSide(input, signal, targetFor, native, cli, caller).catch((error) => {
+      readChatSide(input, signal, targetFor, native, cli, caller, changes).catch((error) => {
         if (error.message === "file_missing") fail("conflict");
         throw error;
       });

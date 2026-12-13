@@ -591,13 +591,22 @@ class Cell {
     event.preventDefault();
     const { fileHref: href, attachmentKey: key, attachmentName: name } = button.dataset;
     const container = this.stream.contains(button) ? this.stream : this.questions.node;
+    const changedRow = ".changed-files .file-row";
+    const fromChange =
+      container === this.stream && href?.startsWith("/") && button.matches(changedRow);
+    const source =
+      href && scope
+        ? { id, scope, href, ...(fromChange ? { fromChange: true as const } : {}) }
+        : undefined;
     // A streaming update can replace the message DOM while file metadata is in flight.
     const currentLink = () => {
       if (this.disposed || this.id !== id || this.scope !== scope) return;
-      if (container.contains(button)) return button;
+      if (container.contains(button) && (!fromChange || button.matches(changedRow))) return button;
       return Array.from(container.querySelectorAll<HTMLButtonElement>(selector)).find(
-        ({ dataset }) =>
-          href ? dataset.fileHref === href : !!key && dataset.attachmentKey === key,
+        (candidate) =>
+          href
+            ? candidate.dataset.fileHref === href && (!fromChange || candidate.matches(changedRow))
+            : !!key && candidate.dataset.attachmentKey === key,
       );
     };
     const fail = (error: unknown) => {
@@ -614,7 +623,7 @@ class Cell {
     };
     const request = async (destination: FileDestination | "info") => {
       if (!scope || !currentLink()) throw Error("unavailable");
-      if (href) return orca.plugin.request("grid.openFile", { id, scope, href, destination });
+      if (source) return orca.plugin.request("grid.openFile", { ...source, destination });
       if (key && destination !== "editor" && destination !== "browser")
         return orca.plugin.request("grid.attachmentAction", { key, destination });
       throw Error("unavailable");
@@ -625,7 +634,7 @@ class Cell {
       if (destination === "editor") {
         if (!scope) return fail(Error("unavailable"));
         if (key && name) return filesPane.open({ key, name }, anchor);
-        if (href) return filesPane.open({ id, scope, href }, anchor);
+        if (source) return filesPane.open(source, anchor);
         return;
       }
       this.openingFile = true;

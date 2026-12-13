@@ -4,7 +4,7 @@ import { fileHref } from "./file-links";
 import { highlight } from "./syntax";
 
 export type FileSource =
-  | { id: string; scope: string; href: string }
+  | { id: string; scope: string; href: string; fromChange?: true }
   | { key: string; name: string };
 
 export type SideFile = {
@@ -51,15 +51,22 @@ export function documentLink(
   href: string,
 ): FileSource | undefined {
   if ("key" in source) return;
-  if (/^(?:file:\/\/\/|\/|~\/)/i.test(href)) return { ...source, href };
-  const dir = relative.split("/").slice(0, -1).map(encodeURIComponent);
+  // A document link is never a click on the changed-files list. Keep an absolute
+  // parent absolute so its sibling cannot resolve inside a different workspace.
+  const { id, scope } = source;
+  if (/^(?:file:\/\/\/|\/|~\/)/i.test(href)) return { id, scope, href };
+  const parts = relative.split("/").slice(0, -1);
+  const dir = source.fromChange
+    ? source.href.split("/").slice(0, -1)
+    : parts.map(encodeURIComponent);
+  let depth = parts.length;
   while (href.startsWith("../")) {
-    if (!dir.length) return;
+    if (depth-- === 0 || !dir.length) return;
     dir.pop();
     href = href.slice(3);
   }
   if (!href || /^(?:\/|~|file:)/i.test(href) || !fileHref(href, "link")) return;
-  return { ...source, href: [...dir, href].join("/") };
+  return { id, scope, href: [...dir, href].join("/") };
 }
 
 export function isMarkdown(path: string) {

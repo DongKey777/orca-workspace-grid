@@ -783,3 +783,207 @@ test("Git comparisons respect the workspace root and accept only linked checkout
     localGit(base, "init", "-q", "-b", "main");
     assert.deepEqual(await action("head", "a b.md"), { head: "unavailable" });
   }));
+
+function outsideChange(run) {
+  return fixture(async ({ base, root, page, worktree, agents }) => {
+    const folder = join(base, "다른 프로젝트 (자료)");
+    await mkdir(folder);
+    const doc = join(folder, "설계 사례.md");
+    const html = join(folder, "학습 예제.html");
+    await writeFile(doc, "원본");
+    await writeFile(html, "<h1>fixture</h1>");
+    const owner = { id: "owner::" + folder, hostId: "local", path: folder };
+    const duplicate = { ...owner, id: owner.id + "::workspace:" + randomUUID() };
+    const ancestor = { ...owner, id: "base::" + base, path: base };
+    const env = { trees: [ancestor, duplicate, owner], owner };
+    const records = new Map();
+    const change = (path, body = {}) => {
+      const n = records.size + 1;
+      const item = {
+        itemId: "file-diff-" + n,
+        sequence: n,
+        revision: 1,
+        body: { kind: "diff", path, patch: { head: "+sample" }, ...body },
+      };
+      page.items.push(item);
+      records.set(item.itemId, item);
+      return item;
+    };
+    const markdown = change(doc);
+    change(html);
+    const writes = [],
+      opens = [];
+    const native = async (_, method, args) => {
+      if (method === "agentSession.history") return { ok: true, page };
+      if (method === "agentSession.item") return { item: records.get(args.itemId) };
+      assert.equal(method, "files.writeIfUnchanged");
+      assert.equal(args.worktree, "id:" + owner.id);
+      assert.equal(args.relativePath, "설계 사례.md");
+      writes.push(args);
+      await writeFile(doc, args.content);
+      return { ok: true };
+    };
+    const cli = async (args) => {
+      if (args[0] === "worktree") {
+        if (args[1] === "list") return { worktrees: env.trees };
+        if (args[3] === "id:" + worktree.id) return { worktree };
+        assert.equal(args[3], "id:" + owner.id);
+        return { worktree: env.owner };
+      }
+      opens.push(args);
+      if (args[0] === "tab") return { browserPageId: "qa" };
+      return { opened: true, worktree: owner.id, relativePath: args[4].slice(7) };
+    };
+    const grid = createGrid(
+      async () => ({ runtimeId: "runtime", agents }),
+      native,
+      undefined,
+      cli,
+      async () => "folder:grid",
+    );
+    const panel = "file-panel";
+    const read = () => grid.read({ id }, undefined, panel);
+    const { scope } = await read();
+    const open = (href, destination = "side", extra = {}, caller = panel) =>
+      grid.openFile(
+        { id, scope, href, destination, fromChange: true, ...extra },
+        undefined,
+        caller,
+      );
+    const save = (revision, caller = panel) => {
+      const bytes = Buffer.from("새 내용");
+      return grid.saveFile(
+        {
+          id,
+          scope,
+          href: doc,
+          fromChange: true,
+          revision,
+          nonce: randomUUID(),
+          offset: 0,
+          size: bytes.length,
+          content: bytes.toString("base64"),
+        },
+        undefined,
+        caller,
+      );
+    };
+    await run({
+      env,
+      root,
+      folder,
+      doc,
+      html,
+      markdown,
+      owner,
+      open,
+      save,
+      opens,
+      writes,
+      page,
+      change,
+      read,
+    });
+  });
+}
+
+test("a confirmed edit chooses the closest local workspace, preserves the Grid and saves there", () =>
+  outsideChange(async ({ doc, html, open, save, owner, opens, writes, page, read }) => {
+    const data = await open(doc);
+    assert.equal(data.text, "원본");
+    assert.ok(data.revision);
+    assert.equal(data.relative, "설계 사례.md");
+    assert.equal((await open(doc, "info")).path, doc);
+    await open(html, "browser");
+    assert.deepEqual(opens[0], [
+      "tab",
+      "create",
+      "--worktree",
+      "id:folder:grid",
+      "--url=" + pathToFileURL(html).href,
+      "--split",
+      "right",
+    ]);
+    await open(doc, "editor");
+    assert.equal(opens[1][3], "id:" + owner.id);
+    page.items = [];
+    await read();
+    await assert.rejects(save(data.revision, "unrelated"), /file_outside/);
+    await save(data.revision);
+    assert.equal(await readFile(doc, "utf8"), "새 내용");
+    await assert.rejects(save(data.revision), /conflict/);
+    assert.equal(writes.length, 1);
+  }));
+
+test("an external path requires this panel's native diff, the correct epoch and a direct click", () =>
+  outsideChange(async ({ folder, doc, open, opens, page, read, change, markdown }) => {
+    const nearby = join(folder, "nearby.md");
+    await writeFile(nearby, "not requested");
+    change(nearby, {
+      kind: "tool-call",
+      name: "Read",
+      state: "completed",
+      input: { path: nearby },
+    });
+    await read();
+    await assert.rejects(open(nearby), /file_outside/);
+    await assert.rejects(open(doc, "side", { fromChange: undefined }), /file_outside/);
+    await assert.rejects(open(doc, "side", {}, "not-the-panel"), /file_outside/);
+    await assert.rejects(open(doc + "#L1"), /file_outside/);
+    await assert.rejects(open(pathToFileURL(doc).href), /file_outside/);
+    markdown.revision++;
+    await assert.rejects(open(doc), /file_outside/);
+    await read();
+    markdown.body.path = nearby;
+    await assert.rejects(open(doc), /file_outside/);
+    markdown.body.path = doc;
+    markdown.agentId = "child";
+    await assert.rejects(open(doc), /file_outside/);
+    delete markdown.agentId;
+    page.epoch = "rotated";
+    await assert.rejects(open(doc, "editor"), /conflict/);
+    assert.equal(opens.length, 0);
+  }));
+
+test("deleted, private, executable and redirected documents never open outside the original workspace", () =>
+  outsideChange(async ({ folder, open, opens, change, read, html }) => {
+    const secret = join(folder, "credentials.json");
+    const removed = join(folder, "gone.md");
+    const linked = join(folder, "link.html");
+    const hard = join(folder, "hard.md");
+    const script = join(folder, "exec.html");
+    await writeFile(secret, "private");
+    await writeFile(removed, "deleted");
+    await writeFile(script, "executable", { mode: 0o700 });
+    await symlink(html, linked);
+    await link(removed, hard);
+    for (const path of [secret, linked, hard, script]) change(path);
+    change(removed, { patch: { head: "deleted file mode 100644" } });
+    await read();
+    await assert.rejects(open(removed), /file_outside/);
+    await assert.rejects(open(secret, "info"), /file_unsupported/);
+    assert.equal((await open(secret)).reason, "private");
+    await assert.rejects(open(linked, "browser"), /file_outside/);
+    await assert.rejects(open(hard, "editor"), /file_unsupported/);
+    await assert.rejects(open(script, "browser"), /file_unsupported/);
+    assert.equal(opens.length, 0);
+  }));
+
+test("an unregistered, archived, remote or changed owner cannot route a cross-workspace open", () =>
+  outsideChange(async ({ doc, open, env, owner, opens }) => {
+    for (const trees of [
+      [],
+      [{ ...owner, hostId: "remote" }],
+      [{ ...owner, isArchived: true }],
+      [{ ...owner, runtimeOwnerEnvironmentId: "other" }],
+    ]) {
+      env.trees = trees;
+      await assert.rejects(open(doc, "editor"), /file_unregistered/);
+    }
+    env.trees = [owner];
+    env.owner = { ...owner, id: "changed" };
+    await assert.rejects(open(doc, "editor"), /not_permitted/);
+    env.owner = { ...owner, hostId: "remote" };
+    await assert.rejects(open(doc, "editor"), /not_permitted/);
+    assert.equal(opens.length, 0);
+  }));
