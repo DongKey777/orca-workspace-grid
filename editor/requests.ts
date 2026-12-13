@@ -34,7 +34,8 @@ export async function readWithRetry<T>(run: () => Promise<T>, wait = pause): Pro
       return await run();
     } catch (error) {
       const code = errorCode(error);
-      if ((error as { message?: string })?.message === "file_missing") throw error;
+      const message = (error as { message?: string })?.message;
+      if (message === "file_missing" || message === "image_unavailable") throw error;
       const limited = code === "rate_limited";
       if (
         attempt >= (limited ? 2 : 1) ||

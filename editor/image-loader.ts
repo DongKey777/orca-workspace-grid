@@ -1,8 +1,24 @@
-import { requestSlot, readWithRetry } from "./requests";
+import { errorCode, requestSlot, readWithRetry } from "./requests";
 import type { ImageRef } from "./images";
 
-// Each bridge response is capped at 1 MiB. Never combine segments from different reads.
-async function load(ref: ImageRef, signal: AbortSignal): Promise<string> {
+function backoff(ms: number, signal: AbortSignal) {
+  signal.throwIfAborted();
+  return new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", cancel);
+      resolve();
+    }, ms);
+    function cancel() {
+      clearTimeout(timer);
+      reject(signal.reason);
+    }
+    signal.addEventListener("abort", cancel, { once: true });
+  });
+}
+
+// A null result means a previous chunk is no longer current. Discard the entire
+// partial image before re-reading. Never concatenate different snapshots.
+async function load(ref: ImageRef, signal: AbortSignal): Promise<string | null> {
   const pieces: string[] = [];
   let offset = 0,
     digest: string | undefined,
@@ -10,23 +26,26 @@ async function load(ref: ImageRef, signal: AbortSignal): Promise<string> {
     total = 0;
   do {
     signal.throwIfAborted();
-    const part: {
-      key: string;
-      offset: number;
-      digest: string;
-      type: string;
-      total: number;
-      content: string;
-    } = await readWithRetry(async () => {
-      await requestSlot();
-      signal.throwIfAborted();
-      return orca.plugin.request(
-        "grid.image",
-        { key: ref.key, offset, ...(digest ? { digest } : {}) },
-        { timeoutMs: 16000 },
-      );
-    });
+    const part = await readWithRetry(
+      async () => {
+        await requestSlot();
+        signal.throwIfAborted();
+        try {
+          return await orca.plugin.request(
+            "grid.image",
+            { key: ref.key, offset, ...(digest ? { digest } : {}) },
+            { timeoutMs: 16000, signal },
+          );
+        } catch (error) {
+          signal.throwIfAborted();
+          if (offset && errorCode(error) === "conflict") return null;
+          throw error;
+        }
+      },
+      (ms) => backoff(ms, signal),
+    );
     signal.throwIfAborted();
+    if (!part) return null;
     if (
       part.key !== ref.key ||
       part.offset !== offset ||
@@ -36,10 +55,11 @@ async function load(ref: ImageRef, signal: AbortSignal): Promise<string> {
       !part.content.length ||
       part.content.length > 512 * 1024 ||
       part.content.length + offset > part.total ||
-      !/^[a-f0-9]{64}$/.test(part.digest) ||
-      (offset && (digest !== part.digest || type !== part.type || total !== part.total))
+      !/^[a-f0-9]{64}$/.test(part.digest)
     )
       throw Error("Inconsistent image");
+    if (offset && (digest !== part.digest || type !== part.type || total !== part.total))
+      return null;
     total = part.total;
     type = part.type;
     digest = part.digest;
@@ -49,17 +69,34 @@ async function load(ref: ImageRef, signal: AbortSignal): Promise<string> {
   return "data:" + type + ";base64," + pieces.join("");
 }
 
-// Bound decodes and transfers independently of chat polling.
+// A tile leaving the viewport should not hold a place in the transfer queue.
 let active = 0;
-const waiting: Array<() => void> = [];
+const waiting = new Set<() => void>();
 export async function loadChatImage(ref: ImageRef, signal: AbortSignal) {
-  if (active >= 3) await new Promise<void>((resolve) => waiting.push(resolve));
-  else active++;
+  signal.throwIfAborted();
+  if (active < 3) active++;
+  else
+    await new Promise<void>((resolve, reject) => {
+      const resume = () => {
+        signal.removeEventListener("abort", cancel);
+        resolve();
+      };
+      const cancel = () => {
+        waiting.delete(resume);
+        reject(signal.reason);
+      };
+      waiting.add(resume);
+      signal.addEventListener("abort", cancel, { once: true });
+    });
   try {
-    return await load(ref, signal);
+    const image = (await load(ref, signal)) ?? (await load(ref, signal));
+    if (!image) throw Error("image_interrupted");
+    return image;
   } finally {
-    const next = waiting.shift();
-    if (next) next();
-    else active--;
+    const next = waiting.values().next().value;
+    if (next) {
+      waiting.delete(next);
+      next();
+    } else active--;
   }
 }

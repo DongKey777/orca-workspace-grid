@@ -214,6 +214,76 @@ function mockOrca({ saved, remembered, backups }) {
   };
 }
 
+async function imageRecovery(page) {
+  await page.evaluate(() => {
+    const original = orca.plugin.request;
+    const bytes = document.createElement("canvas").toDataURL("image/png").split(",")[1];
+    const names = ["c11", "c12", "c13", "c21", "c22", "c23", "c24"];
+    testGrid.imageRequests = Object.fromEntries(names.map((key) => [key, []]));
+    orca.plugin.request = async (method, input, options) => {
+      if (method !== "grid.image") return original(method, input, options);
+      const { key, offset } = input;
+      const requests = testGrid.imageRequests[key];
+      requests.push(offset);
+      if (key === "c11" && !testGrid.restored)
+        throw { code: "action_failed", message: "image_unavailable" };
+      if (key === "c12" && requests.length <= 2) {
+        if (offset) throw { code: "conflict" };
+        return {
+          key,
+          offset,
+          total: 8,
+          content: "AAAA",
+          digest: "a".repeat(64),
+          type: "image/png",
+        };
+      }
+      if (key === "c13") throw { code: "too_large" };
+      if (key === "c21") throw { code: "not_permitted" };
+      return {
+        key,
+        offset,
+        total: bytes.length,
+        content: bytes,
+        digest: "b".repeat(64),
+        type: "image/png",
+      };
+    };
+    testGrid.timeline = {
+      version: "images",
+      entries: [
+        {
+          kind: "message",
+          role: "assistant",
+          text: "Viewed image",
+          images: names.map((key) => ({ key, alt: key + ".png" })),
+        },
+      ],
+    };
+    testGrid.changed({ ids: [testGrid.liveId] });
+  });
+  const tiles = page.locator('[data-slot="0"] .image-tile');
+  await tiles.nth(0).getByText("원본 읽기 실패").waitFor();
+  await tiles.nth(1).locator("img").waitFor();
+  await tiles.nth(2).getByText("크기 초과").waitFor();
+  await tiles.nth(3).getByText("접근 제한").waitFor();
+  await tiles.nth(6).locator("img").waitFor();
+  assert.deepEqual(await page.evaluate(() => testGrid.imageRequests.c12), [0, 4, 0]);
+  assert.deepEqual(await page.evaluate(() => testGrid.imageRequests.c11), [0]);
+  await page.evaluate(() => {
+    testGrid.restored = true;
+  });
+  await tiles.nth(0).click();
+  await tiles.nth(0).locator("img").waitFor();
+  assert.deepEqual(await page.evaluate(() => testGrid.imageRequests.c11), [0, 0]);
+  await tiles.nth(0).click();
+  await page.locator(".image-viewer[open]").waitFor();
+  await page.keyboard.press("Escape");
+  console.log(
+    "PASS seven image tiles, one clean transfer restart, specific failure labels and manual retry",
+  );
+}
+
 async function changedFileOrigins(page) {
   const path = "/other/면접 자료/설계 사례.md";
   const demo = "/other/면접 자료/데모.html";
@@ -788,6 +858,7 @@ async function run() {
     console.log("PASS direct reply append without reread and recovery on a skipped revision");
     await mixedTimeline(page);
     await workerCounts(page);
+    await imageRecovery(page);
     await changedFileOrigins(page);
     await mount();
     await at(".stream-later").click();

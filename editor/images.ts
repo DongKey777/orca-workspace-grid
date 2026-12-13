@@ -159,13 +159,30 @@ function preview(opener: HTMLButtonElement) {
   return dialog;
 }
 
-type Tile = { button: HTMLButtonElement; ref: ImageRef; request?: AbortController };
+function imageIssue(error: unknown) {
+  const issue = error as { code?: string; message?: string };
+  if (issue?.message === "image_unavailable") return "원본 읽기 실패";
+  if (issue?.message === "image_interrupted") return "전송 중단";
+  if (issue?.code === "too_large") return "크기 초과";
+  if (issue?.code === "not_permitted") return "접근 제한";
+  if (issue?.code === "rate_limited") return "요청 제한";
+  if (issue?.code === "timeout") return "응답 지연";
+  return "열기 실패";
+}
+
+type Tile = {
+  button: HTMLButtonElement;
+  ref: ImageRef;
+  request?: AbortController;
+  failure?: { text: string; until: number };
+};
 const tag = "workspace-grid-images";
 const strips = new WeakMap<HTMLElement, Tile[]>();
 
 function attach(strip: HTMLElement) {
   const tiles = strips.get(strip)!;
   let dialog: HTMLDialogElement | undefined;
+  let disposed = false;
   function unload(tile: Tile) {
     tile.request?.abort();
     tile.request = undefined;
@@ -174,9 +191,33 @@ function attach(strip: HTMLElement) {
     b.onclick = null;
     b.replaceChildren();
     b.removeAttribute("aria-busy");
+    b.removeAttribute("title");
+    b.setAttribute("aria-label", tile.ref.alt || "이미지");
+  }
+  function showIssue(tile: Tile, reason: string) {
+    const { button: b, ref } = tile;
+    const label = ref.alt || "이미지";
+    b.removeAttribute("aria-busy");
+    b.disabled = false;
+    b.title = label + " · " + reason + " · 다시 시도";
+    b.setAttribute("aria-label", b.title);
+    b.replaceChildren(
+      el("span", "clip", label),
+      el("span", "clip", reason),
+      el("span", "image-retry", "다시 시도"),
+    );
+    b.onclick = () => {
+      tile.failure = undefined;
+      unload(tile);
+      void read(tile);
+    };
   }
   async function read(tile: Tile) {
-    if (!load || !strip.isConnected || document.hidden || tile.request) return;
+    if (!load || disposed || !strip.isConnected || document.hidden || tile.request) return;
+    // Re-entering the viewport repeatedly should not hammer a missing file.
+    if (tile.failure && performance.now() < tile.failure.until)
+      return showIssue(tile, tile.failure.text);
+    tile.failure = undefined;
     const { button: b, ref } = tile;
     const request = (tile.request = new AbortController());
     const label = ref.alt || "이미지";
@@ -211,24 +252,16 @@ function attach(strip: HTMLElement) {
         );
       };
       b.dispatchEvent(new Event("grid-image-size", { bubbles: true }));
-    } catch {
-      if (request.signal.aborted) return;
-      b.title = label + " · 미리보기를 사용할 수 없음 · 다시 시도";
-      b.setAttribute("aria-label", b.title);
-      b.replaceChildren(
-        glyph("M3 12a9 9 0 1 0 3-7L3 8m0-6v6h6"),
-        el("span", "clip", label),
-        el("span", "clip", "다시 시도"),
-      );
-      b.onclick = () => {
-        unload(tile);
-        void read(tile);
-      };
+    } catch (error) {
+      if (request.signal.aborted || !b.isConnected) return;
+      tile.failure = { text: imageIssue(error), until: performance.now() + 15000 };
+      return showIssue(tile, tile.failure.text);
     }
     b.removeAttribute("aria-busy");
     b.disabled = false;
   }
   const observer = new IntersectionObserver((entries) => {
+    if (disposed) return;
     for (const entry of entries) {
       const tile = tiles.find((t) => t.button === entry.target);
       if (!tile) continue;
@@ -246,6 +279,7 @@ function attach(strip: HTMLElement) {
   document.addEventListener("visibilitychange", watch);
   watch();
   return () => {
+    disposed = true;
     observer.disconnect();
     document.removeEventListener("visibilitychange", watch);
     tiles.forEach(unload);
@@ -293,7 +327,8 @@ export const imagesCss = `
 .image-tile:enabled:hover{border-color:var(--orca-ring,var(--accent))}
 .image-strip .image-tile:enabled:not(:has(img)){cursor:pointer}
 .image-strip .image-tile:disabled{opacity:1;cursor:default}
-.image-tile span{max-width:90%}
+.image-tile span{max-width:94%;line-height:16px}
+.image-tile .image-retry{color:var(--fg);font-weight:500}
 .image-tile img{width:100%;height:100%;object-fit:cover}
 .image-viewer{position:fixed;margin:0;inset:0;width:100%;height:100%;max-width:none;max-height:none;border:0;padding:0;background:transparent;overflow:hidden;color:var(--fg)}
 .image-viewer::backdrop{background:rgb(0 0 0 / 80%)}

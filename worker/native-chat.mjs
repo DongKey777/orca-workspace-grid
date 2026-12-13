@@ -197,7 +197,9 @@ function queueView(target, page, imageRef) {
   for (const card of cards) {
     const origin = origins.get(card.id);
     if (card.images && imageRef)
-      card.imageRefs = origin.body.blocks.filter((b) => b.type === "image-ref").map(imageRef);
+      card.imageRefs = origin.body.blocks
+        .filter((b) => b.type === "image-ref")
+        .map((block) => imageRef(block, { itemId: origin.messageId }));
     if (
       card.editable &&
       !blocked &&
@@ -386,7 +388,13 @@ export async function nativeHistory(
   const roster = rosterFor(page);
   const entries = transcriptItems(page)
     .map((item) => {
-      const entry = projectItem(item, prompts, imageRef, attachments, roster);
+      const entry = projectItem(
+        item,
+        prompts,
+        (block) => imageRef(block, item),
+        attachments,
+        roster,
+      );
       if (entry) {
         historyItem(entry, item, roster);
         if (item.steering) {
