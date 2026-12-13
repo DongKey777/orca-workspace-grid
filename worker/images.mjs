@@ -3,6 +3,7 @@ import { basename, isAbsolute } from "node:path";
 import { readRasterImageDimensions } from "./raster.mjs";
 
 const PART = 512 * 1024;
+const MAX_REFS = 2048;
 const MAX_BYTES = 10 * 1024 * 1024;
 const MAX_DATA = Math.ceil(MAX_BYTES / 3) * 4;
 const types = new Set(["image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp"]);
@@ -122,7 +123,7 @@ function recentImages() {
 
 // Match the editor's prepend and overlap logic. When the tail advances, an
 // expanded transcript still displays the prefix that just left the tail.
-function grantWindow(previous, page, earlier) {
+function grantWindow(previous, page, earlier, refs) {
   let rows = page.entries.map((row) => ({
     id: row.itemId,
     keys: row.images?.map((image) => image.key),
@@ -141,7 +142,12 @@ function grantWindow(previous, page, earlier) {
   const queue = earlier
     ? (previous?.queue ?? [])
     : (page.queue?.cards ?? []).flatMap((card) => card.imageRefs?.map((ref) => ref.key) ?? []);
-  rows = rows.slice(-4096);
+  // Keep the recent overlap anchors and older rows with a live image reference.
+  // Plain history must not evict the page the user just scrolled to.
+  if (rows.length > MAX_REFS * 2) {
+    const tail = rows.length - MAX_REFS;
+    rows = rows.filter((row, index) => index >= tail || row.keys?.some((key) => refs.has(key)));
+  }
   const keys = new Set(queue);
   for (const row of rows) for (const key of row.keys ?? []) keys.add(key);
   return { rows, keys, queue, expanded, scope: page.scope };
@@ -188,7 +194,7 @@ export function imageService(call, targetFor) {
       }
       refs.set(key, { target, id, path, url, size, cacheable: !!(path && item?.itemId) });
       refBytes += size;
-      while (refs.size > 2048 || refBytes > 16 * 1024 * 1024) {
+      while (refs.size > MAX_REFS || refBytes > 16 * 1024 * 1024) {
         const oldest = refs.keys().next().value;
         refBytes -= refs.get(oldest).size;
         refs.delete(oldest);
@@ -213,7 +219,7 @@ export function imageService(call, targetFor) {
     const previous = grants.get(slot);
     if (earlier && previous && previous.scope !== page.scope) return;
     const same = previous?.scope === page.scope ? previous : undefined;
-    const next = grantWindow(same, page, earlier);
+    const next = grantWindow(same, page, earlier, refs);
     grants.delete(slot);
     if (next.keys.size || next.expanded || page.older || next.rows.length) grants.set(slot, next);
     while (grants.size > 64) grants.delete(grants.keys().next().value);

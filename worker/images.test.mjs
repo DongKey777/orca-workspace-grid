@@ -117,3 +117,18 @@ test("recent images evict the oldest entries and stale access never releases cac
   host.target = { ...target, worktreeId: "other" };
   await assert.rejects(read(rows[1]), { code: "conflict" });
 });
+
+test("images from deep history stay readable while the live tail advances", async () => {
+  const { row, grant, read } = fixture();
+  const textPage = (start) =>
+    Array.from({ length: 50 }, (_, i) => ({ itemId: "row-" + (start + i) }));
+  grant(textPage(4200));
+  for (let start = 4150; start > 0; start -= 50) grant(textPage(start), true);
+  const oldest = row("oldest");
+  grant([oldest], true);
+  assert.equal((await read(oldest)).content, first);
+  grant(textPage(4201));
+  assert.equal((await read(oldest)).content, first);
+  grant(textPage(9000));
+  await assert.rejects(read(oldest), { code: "not_permitted" });
+});
