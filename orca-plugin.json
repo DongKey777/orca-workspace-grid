@@ -1,0 +1,75 @@
+{
+  "manifestVersion": 2,
+  "id": "workspace-grid",
+  "name": "Workspace Grid",
+  "version": "0.16.0",
+  "description": "View and reply to up to six Orca chats across projects in one window. Unofficial macOS plugin with optional live streaming.",
+  "engines": {
+    "orca": ">=1.4.305"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "contributes": {
+    "commands": [
+      {
+        "id": "grid.toggle",
+        "title": "Workspace Grid 열기 / 돌아가기",
+        "when": "global"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "grid.toggle",
+        "key": "Mod+Alt+G",
+        "when": "global"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "grid",
+        "text": "⊞ Grid",
+        "alignment": "right",
+        "tooltip": "Workspace Grid 열기 / 돌아가기 · ⌘⌥G",
+        "command": "grid.toggle"
+      }
+    ],
+    "customEditors": [
+      {
+        "id": "workspace-grid",
+        "title": "Workspace Grid",
+        "extensions": [
+          ".workspace-grid"
+        ],
+        "entry": "editor/main.ts",
+        "frame": "isolated",
+        "icon": "grid.png"
+      }
+    ],
+    "newFiles": [
+      {
+        "id": "new-grid",
+        "title": "Workspace Grid",
+        "extension": ".workspace-grid",
+        "template": "empty.workspace-grid",
+        "icon": "grid.png"
+      }
+    ]
+  },
+  "main": "worker/main.mjs",
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "secrets:own"
+    },
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:write"
+    }
+  ],
+  "icon": "grid.png",
+  "license": "MIT"
+}
