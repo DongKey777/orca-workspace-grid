@@ -1,0 +1,37 @@
+name: Verify Orca Workspace Grid
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    # The automatic pairing and first-run tests exercise macOS-specific branches.
+    runs-on: macos-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+      - name: Run editor and worker tests
+        run: >-
+          node --experimental-transform-types --import ./tools/node-testing.mjs
+          --test editor/*.test.ts worker/*.test.mjs
+      - name: Verify streaming sources and runtime
+        run: node tools/vendor/verify.mjs
+      - name: Verify bundled editors and notices
+        run: |
+          node tools/vendor/monaco.mjs
+          node tools/vendor/rich.mjs
+          node tools/vendor/md-verify.mjs
+          node tools/vendor/worker.mjs --check
+      - name: Check the release archive
+        run: |
+          python3 -B -m unittest tools.test_release
+          python3 -B tools/release.py --check
