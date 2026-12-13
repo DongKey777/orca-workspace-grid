@@ -1,3 +1,4 @@
+import { canSteerInput } from "./steer.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { basename, dirname, isAbsolute, normalize } from "node:path";
 import { fingerprint } from "./queue-model.mjs";
@@ -241,7 +242,7 @@ export function createUploads(call, targetFor) {
     });
   }
 
-  async function submit({ id, text, nonce, attachments, key }, signal, caller) {
+  async function submit({ id, text, nonce, attachments, key, steer }, signal, caller) {
     const target = await current(id, signal);
     const { runtimeId, sessionId } = target;
     const history = await call(
@@ -261,7 +262,15 @@ export function createUploads(call, targetFor) {
     )
       refuse("conflict");
     const body = sendBody(text, resolve(id, target, caller, attachments));
-    const controls = { body, delivery: "queue-if-active" };
+    let immediate = steer === true && canSteerInput(page);
+    if (immediate && target.agent !== "codex") {
+      const options = await call(runtimeId, "agentSession.options", { sessionId }, signal).catch(
+        () => null,
+      );
+      check(signal);
+      immediate = options?.steering === "inject";
+    }
+    const controls = immediate ? { body } : { body, delivery: "queue-if-active" };
     const envelope = {
       sessionId,
       clientOperationId: Date.now() + "-" + nonce.replaceAll("-", "").toLowerCase(),
@@ -286,9 +295,10 @@ export function createUploads(call, targetFor) {
   }
 
   async function send(input, signal, caller) {
-    validate(input, caller, ["text", "nonce", "attachments", "key"]);
-    const { id, text, nonce, attachments, key } = input;
+    validate(input, caller, ["text", "nonce", "attachments", "key", "steer"]);
+    const { id, text, nonce, attachments, key, steer } = input;
     if (
+      (steer !== undefined && typeof steer !== "boolean") ||
       typeof nonce !== "string" ||
       !UUID.test(nonce) ||
       typeof text !== "string" ||
@@ -300,7 +310,7 @@ export function createUploads(call, targetFor) {
     )
       refuse();
     if (text.length > 16000) refuse("too_large");
-    const digest = hash([id, caller, text, attachments, key]);
+    const digest = hash([id, caller, text, attachments, key, steer === true]);
     const prior = sends.get(nonce);
     if (prior) {
       if (prior.digest !== digest) refuse("conflict");

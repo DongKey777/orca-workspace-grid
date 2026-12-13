@@ -1,3 +1,5 @@
+import { createAttachments, type Attachment } from "./attachments";
+import { withUploads } from "./upload";
 import { element as el, markdown } from "./markdown";
 import { glyph } from "./glyph";
 import { newId } from "./sync";
@@ -5,17 +7,23 @@ import { newId } from "./sync";
 export type QuestionPrompt = {
   key: string;
   kind: "async" | "blocking";
+  pending?: boolean;
   questions: {
     title: string;
     options: { label: string; description?: string; preview?: string }[];
     header?: string;
     multi: boolean;
     allowText: boolean;
+    allowEmpty?: boolean;
+    allowFiles?: boolean;
+    multiline?: boolean;
+    placeholder?: string;
+    initialValue?: string;
     skippable?: boolean;
   }[];
 };
-export type Answer = { selected: number[]; other?: string };
-type Choice = { selected: number[]; text: string; typed: boolean };
+export type Answer = { selected: number[]; other?: string; attachments?: string[] };
+type Choice = { selected: number[]; text: string; typed: boolean; files?: Attachment[] };
 type Form = { index: number; choices: Choice[] };
 const draftForms = new Map<string, Form>();
 const check = "M20 6 9 17l-5-5";
@@ -25,11 +33,22 @@ export function choiceLabel(label: string) {
   return { shown: shown || label, recommended: !!shown && shown !== label };
 }
 
-export function answerValues(form: Choice[]): Answer[] {
-  return form.map(({ selected, text, typed }) => ({
-    selected: [...selected],
-    ...(typed && text.trim() ? { other: text.trim() } : {}),
-  }));
+type Question = QuestionPrompt["questions"][number];
+function typedAnswer(choice: Choice, q?: Question) {
+  if (q?.allowEmpty && !q.options.length) return choice.text;
+  if (!choice.typed) return;
+  const text = q?.allowEmpty ? choice.text : choice.text.trim();
+  return text || undefined;
+}
+
+export function answerValues(form: Choice[], questions?: Question[]): Answer[] {
+  return form.map((choice, i) => {
+    const other = typedAnswer(choice, questions?.[i]);
+    return {
+      selected: [...choice.selected].sort((a, b) => a - b),
+      ...(other === undefined ? {} : { other }),
+    };
+  });
 }
 
 function formFor(prompt: QuestionPrompt) {
@@ -37,7 +56,11 @@ function formFor(prompt: QuestionPrompt) {
   if (saved) return saved;
   const form: Form = {
     index: 0,
-    choices: prompt.questions.map(() => ({ selected: [], text: "", typed: false })),
+    choices: prompt.questions.map((q) => ({
+      selected: [],
+      text: q.initialValue ?? "",
+      typed: !q.options.length && !!q.initialValue,
+    })),
   };
   if (draftForms.size >= 32) draftForms.delete(draftForms.keys().next().value!);
   draftForms.set(prompt.key, form);
@@ -53,6 +76,7 @@ export function createQuestions(
     answers?: Answer[];
   }) => Promise<void>,
   refresh: () => void,
+  session: () => string | null = () => null,
 ) {
   const node = el("section", "ask-card");
   node.hidden = true;
@@ -64,7 +88,6 @@ export function createQuestions(
   const free = el("label", "ask-free");
   const field = el("textarea");
   field.rows = 1;
-  field.maxLength = 12000;
   field.dataset.nativeChatAnswerField = "";
   field.placeholder = "답변을 입력하세요";
   field.setAttribute("aria-label", field.placeholder);
@@ -76,6 +99,7 @@ export function createQuestions(
   confirm.type = "button";
   footer.append(note, confirm);
 
+  let attachments: ReturnType<typeof createAttachments> | undefined;
   let prompt: QuestionPrompt | undefined;
   let form: Form;
   let enabled = false,
@@ -86,11 +110,16 @@ export function createQuestions(
 
   let timer: ReturnType<typeof setTimeout> | undefined;
   const rows: HTMLButtonElement[] = [];
-  const blocked = () => !prompt || !enabled || disposed || busy || !!node.hidden;
+  const blocked = () =>
+    !prompt || !!prompt.pending || !enabled || disposed || busy || !!node.hidden;
   const interactive = () => !blocked() && current() && node.isConnected && !document.hidden;
   const answered = (i: number) => {
     const choice = form.choices[i];
-    return !!(choice.selected.length || (choice.typed && choice.text.trim()));
+    return !!(
+      choice.selected.length ||
+      choice.files?.length ||
+      typedAnswer(choice, prompt?.questions[i]) !== undefined
+    );
   };
   function cancel() {
     clearTimeout(timer);
@@ -102,7 +131,10 @@ export function createQuestions(
   }
   function dimensions() {
     field.style.height = "auto";
-    field.style.height = Math.min(120, Math.max(20, field.scrollHeight)) + "px";
+    const multiline = !!prompt?.questions[form.index].multiline;
+    field.rows = multiline ? 3 : 1;
+    field.style.height =
+      Math.min(multiline ? 240 : 120, Math.max(multiline ? 64 : 20, field.scrollHeight)) + "px";
   }
   function paint() {
     if (!prompt || node.hidden) return;
@@ -114,7 +146,18 @@ export function createQuestions(
       prompt.kind === "async" &&
       !answered(index) &&
       (!last || !choices.some((_, i) => answered(i)));
-    confirm.textContent = busy ? "전송 중…" : skip ? "건너뛰기" : last ? "제출" : "다음";
+    const missing =
+      prompt.kind === "blocking" &&
+      prompt.questions.some((item, i) => !item.skippable && i !== index && !answered(i));
+    confirm.textContent = prompt.pending
+      ? "전달 확인 중…"
+      : busy
+        ? "전송 중…"
+        : skip
+          ? "건너뛰기"
+          : last && !missing
+            ? "제출"
+            : "다음";
     confirm.classList.toggle("skip", skip);
     const required = prompt.kind === "blocking" && !q.skippable;
     confirm.disabled =
@@ -122,7 +165,8 @@ export function createQuestions(
       (required && !answered(index)) ||
       (last && !skip && !choices.some((_, i) => answered(i)));
     field.disabled = blocked();
-    node.setAttribute("aria-busy", String(busy));
+    attachments?.setDisabled(blocked());
+    node.setAttribute("aria-busy", String(busy || !!prompt.pending));
     for (const control of heading.querySelectorAll<HTMLButtonElement>(".ask-control"))
       control.disabled = blocked() || control.dataset.end === "true";
     rows.forEach((button, i) => {
@@ -136,7 +180,7 @@ export function createQuestions(
     free.hidden = folded || !q.allowText;
     list.hidden = folded || !q.options.length;
     footer.hidden = folded;
-    const typed = choice.typed && !!choice.text.trim();
+    const typed = choice.typed && typedAnswer(choice, q) !== undefined;
     free.classList.toggle("picked", typed);
     free.firstElementChild!.replaceChildren(
       glyph(typed ? check : "m4 16 13-13 4 4-13 13-5 1zM14 6l4 4"),
@@ -154,9 +198,11 @@ export function createQuestions(
         return;
       }
     }
-    const answers = answerValues(form.choices);
+    const answers = answerValues(form.choices, prompt.questions);
+    const files = action === "answer" ? form.choices.flatMap((c) => c.files ?? []) : [];
+    const sizes = form.choices.map((c) => c.files?.length ?? 0);
     const hadFocus = node.contains(document.activeElement);
-    if (new TextEncoder().encode(JSON.stringify(answers)).length > 58000) {
+    if (action === "answer" && new TextEncoder().encode(JSON.stringify(answers)).length > 56000) {
       issue("답변을 조금 줄여 주세요.");
       return;
     }
@@ -164,10 +210,33 @@ export function createQuestions(
     issue();
     paint();
     try {
-      await send({ key, nonce: newId(), action, ...(action === "answer" ? { answers } : {}) });
-      draftForms.delete(key);
+      const submitAnswers = () =>
+        send({ key, nonce: newId(), action, ...(action === "answer" ? { answers } : {}) });
+      if (files.length) {
+        const id = session();
+        if (!id) throw Error("unavailable");
+        await withUploads(
+          id,
+          files,
+          async (parts) => {
+            if (!parts.every((p): p is string => typeof p === "string"))
+              throw Error("invalid_params");
+            let at = 0;
+            for (const [i, count] of sizes.entries()) {
+              if (count) answers[i].attachments = parts.slice(at, at + count);
+              at += count;
+            }
+            return submitAnswers();
+          },
+          async () => {
+            if (disposed || !enabled || prompt?.key !== key || prompt.pending || session() !== id)
+              throw Object.assign(Error("conflict"), { code: "conflict" });
+          },
+        );
+      } else await submitAnswers();
       if (disposed || prompt?.key !== key) return;
-
+      // Async sends can be rejected or withdrawn after the host receives them.
+      if (action === "skip" || prompt.kind === "blocking") draftForms.delete(key);
       node.hidden = true;
       if (hadFocus)
         requestAnimationFrame(() => {
@@ -209,8 +278,9 @@ export function createQuestions(
     cancel();
     issue();
     const picked = choice.selected.includes(i);
-    if (enter && picked && !q.multi) {
-      proceed();
+    const preview = !q.multi && q.options.some((o) => o.preview);
+    if (picked && !q.multi && (enter || preview)) {
+      if (enter) proceed();
       return;
     }
     if (q.multi)
@@ -220,7 +290,7 @@ export function createQuestions(
       choice.selected = picked ? [] : [i];
     }
     paint();
-    if (!q.multi && !picked && !q.options.some((o) => o.preview)) timer = setTimeout(proceed, 200);
+    if (!q.multi && !picked && !preview) timer = setTimeout(proceed, 200);
   }
   function go(i: number) {
     if (!prompt || !prompt.questions[i] || blocked()) return;
@@ -294,11 +364,54 @@ export function createQuestions(
       rows.push(row);
     });
     list.replaceChildren(...rows);
+    field.placeholder = q.placeholder || "답변을 입력하세요";
+    field.setAttribute("aria-label", field.placeholder);
     field.value = form.choices[index].text;
+    attachments?.dispose();
+    attachments?.node.remove();
+    attachments?.button.remove();
+    attachments = undefined;
+    if (kind === "blocking" && q.allowFiles && q.allowText && !folded && session()) {
+      const choice = form.choices[index];
+      const controls = createAttachments(field, node, () => {
+        cancel();
+        const files = controls.items();
+        if (files.length > 10) {
+          controls.reset(choice.files ?? []);
+          issue("답변마다 파일 10개까지 첨부할 수 있어요.");
+          return;
+        }
+        issue();
+        choice.files = files;
+        paint();
+      });
+      attachments = controls;
+      controls.button.addEventListener("pointerdown", cancel);
+      controls.button.addEventListener("click", cancel);
+      controls.reset(choice.files ?? []);
+      footer.prepend(controls.button);
+      node.insertBefore(controls.node, footer);
+    }
     node.scrollTop = 0;
     paint();
     dimensions();
   }
+  free.addEventListener("pointerdown", cancel);
+  free.addEventListener("click", (e) => {
+    if (!prompt || !e.isTrusted || blocked()) return;
+    cancel();
+    const choice = form.choices[form.index];
+    if (choice.text.trim()) {
+      choice.typed = true;
+      if (!prompt.questions[form.index].multi) choice.selected = [];
+      paint();
+    }
+  });
+  field.addEventListener("blur", () => {
+    composing = false;
+  });
+  node.addEventListener("dragenter", cancel);
+  field.addEventListener("paste", cancel);
   field.addEventListener("compositionstart", () => {
     composing = true;
     cancel();
@@ -311,6 +424,11 @@ export function createQuestions(
     cancel();
     issue();
     const choice = form.choices[form.index];
+    if (!prompt.questions[form.index].multiline && /[\r\n\u2028\u2029]/.test(field.value)) {
+      const at = field.selectionEnd;
+      field.value = field.value.replace(/[\r\n\u2028\u2029]/g, " ");
+      field.setSelectionRange(at, at);
+    }
     choice.text = field.value;
     choice.typed = !!choice.text.trim();
     if (choice.typed && !prompt.questions[form.index].multi) choice.selected = [];
@@ -357,8 +475,16 @@ export function createQuestions(
     const row = rows.indexOf(target as HTMLButtonElement);
     if (!typed && /^[1-9]$/.test(e.key) && rows[Number(e.key) - 1]) {
       e.preventDefault();
-      if (!e.repeat) pick(Number(e.key) - 1);
+      if (!e.repeat) {
+        const i = Number(e.key) - 1;
+        const q = prompt.questions[form.index];
+        if (!q.multi && q.options.some((o) => o.preview)) {
+          cancel();
+          rows[i].focus();
+        } else pick(i);
+      }
     } else if (e.key === "Enter" && (typed || row >= 0 || target === node)) {
+      if (typed && prompt.questions[form.index].multiline) return;
       e.preventDefault();
       if (!e.repeat) {
         if (row >= 0) pick(row, true);
@@ -392,8 +518,12 @@ export function createQuestions(
       const availabilityChanged = enabled !== canAnswer;
       enabled = canAnswer;
       if (!enabled) cancel();
-      if (next?.key === prompt?.key) {
-        if (prompt && availabilityChanged) paint();
+      if (node.hidden && next === prompt) return;
+      if (next?.key === prompt?.key && (!next || !node.hidden)) {
+        const changed = next?.pending !== prompt?.pending;
+        prompt = next;
+        if (next?.pending) cancel();
+        if (prompt && (availabilityChanged || changed)) paint();
         return;
       }
       cancel();
@@ -404,6 +534,9 @@ export function createQuestions(
       folded = false;
       node.hidden = !next;
       if (!next) {
+        attachments?.dispose();
+        attachments?.button.remove();
+        attachments = undefined;
         node.replaceChildren();
         list.replaceChildren();
         field.value = "";
@@ -413,10 +546,21 @@ export function createQuestions(
       node.replaceChildren(heading, list, free, footer);
       form = formFor(next);
       draw();
+      // Blocking questions replace the active composer. Async cards never steal focus.
+      if (
+        next.kind === "blocking" &&
+        current() &&
+        node.closest(".pane")?.contains(document.activeElement)
+      ) {
+        if (!next.questions[form.index].options.length && next.questions[form.index].allowText)
+          field.focus({ preventScroll: true });
+        else node.focus({ preventScroll: true });
+      }
     },
     blocking: () => !!prompt && !node.hidden && prompt.kind === "blocking",
     dispose() {
       disposed = true;
+      attachments?.dispose();
       cancel();
     },
   };
@@ -447,7 +591,7 @@ export const questionCss = `
 .ask-preview{margin:6px 0 0;white-space:pre-wrap;font-size:12px}
 .ask-free{margin:8px 14px 0;width:auto;padding-block:8px}
 .ask-free:not(.picked) .ask-number{box-shadow:none;background:none;color:var(--muted)}
-.ask-free textarea{min-width:0;min-height:20px;max-height:120px;padding:1px 0;resize:none;line-height:20px;scrollbar-width:thin}
+.ask-free textarea[rows="3"]{min-height:64px;max-height:240px}.ask-footer .attachment-trigger{margin-right:auto}.ask-card>.attachment-list{padding:5px 14px 0}.ask-free textarea{min-width:0;min-height:20px;max-height:120px;padding:1px 0;resize:none;line-height:20px;scrollbar-width:thin}
 .ask-footer{display:flex;align-items:center;justify-content:flex-end;gap:8px;padding:12px 14px 14px}
 .ask-error{min-width:0;font-size:12px;color:var(--danger);overflow-wrap:anywhere}
 .ask-confirm{flex:none;min-width:92px;height:32px;padding:0 12px;border-radius:10px;font-weight:600}

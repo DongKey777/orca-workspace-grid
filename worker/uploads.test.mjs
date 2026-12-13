@@ -1,6 +1,7 @@
 import { assert, test } from "orca/testing";
 import { createHash, randomUUID } from "node:crypto";
 import { createUploads } from "./uploads.mjs";
+import { fingerprint } from "./queue-model.mjs";
 
 const id = "session_one",
   panel = "editor_1";
@@ -45,10 +46,19 @@ function fixture() {
         entry.aborted = true;
         return { aborted: true };
       }
+      if (method === "agentSession.options") {
+        if (settings.optionsFailure) throw Error("options unavailable");
+        return { steering: settings.steering };
+      }
       if (method === "agentSession.history")
         return {
           ok: true,
-          page: { sessionId: owner.sessionId, fence: settings.fence, epoch: "epoch" },
+          page: {
+            sessionId: owner.sessionId,
+            fence: settings.fence,
+            epoch: "epoch",
+            ...settings.page,
+          },
         };
       if (method === "agentSession.send") {
         sent.push(args);
@@ -222,4 +232,68 @@ test("a text-only reply uses the same checked session and rejects a stale fence 
   settings.fence = 2;
   await assert.rejects(send([], { text }), /conflict/);
   assert.equal(sent.length, 1);
+});
+
+test("an explicit alternate send joins the active turn, including its files and exact payload fingerprint", async () => {
+  const { settings, sent, send, add } = fixture();
+  settings.page = { working: true, actionablePromptIds: [], queuedMessages: [] };
+  settings.submission = "accepted";
+  const token = await add("note.txt");
+  const nonce = randomUUID();
+  const response = await send([token], { nonce, steer: true });
+  assert.equal(response.delivery, "admitted_submitted");
+  assert.equal(sent.length, 1);
+  const { envelope, ...fields } = sent[0];
+  assert.deepEqual(Object.keys(fields), ["body"]);
+  assert.match(fields.body.blocks[0].text, /note\.txt"/);
+  assert.equal(
+    envelope.payloadFingerprint,
+    fingerprint("agentSession.send", owner.sessionId, { body: fields.body }),
+  );
+  await assert.rejects(send([token], { nonce }), { code: "conflict" });
+  await assert.rejects(send([], { steer: "true" }), { code: "invalid_params" });
+  assert.equal(sent.length, 1);
+});
+
+test("default sends still queue; alternate respects idle turns, prompt holds and pending commands", async () => {
+  const { settings, sent, send } = fixture();
+  const page = { working: true, actionablePromptIds: [], queuedMessages: null };
+  const command = { state: "waiting", body: { command: { name: "compact" } } };
+  settings.page = page;
+  await send([]);
+  assert.equal(sent[0].delivery, "queue-if-active");
+  for (const override of [
+    { working: false },
+    { actionablePromptIds: ["waiting"] },
+    { queuedMessages: [command] },
+    { queuedMessages: undefined },
+    { actionablePromptIds: undefined },
+  ]) {
+    settings.page = { ...page, ...override };
+    await send([], { steer: true });
+    assert.equal(sent.at(-1).delivery, "queue-if-active");
+  }
+  for (const override of [
+    { queuedMessages: [{ ...command, paused: true }] },
+    { queuedMessages: [{ ...command, state: "returned" }] },
+    { queuedMessages: [{ state: "waiting", body: { kind: "message" } }] },
+  ]) {
+    settings.page = { ...page, ...override };
+    await send([], { steer: true });
+    assert.equal("delivery" in sent.at(-1), false);
+  }
+});
+
+test("non-Codex providers must advertise live injection for direct follow-ups", async () => {
+  const { settings, sent, send } = fixture();
+  settings.target = { ...owner, agent: "claude" };
+  settings.page = { working: true, actionablePromptIds: [], queuedMessages: [] };
+  for (const steering of [undefined, "queue", "inject"]) {
+    settings.steering = steering;
+    await send([], { steer: true });
+    assert.equal(sent.at(-1).delivery, steering === "inject" ? undefined : "queue-if-active");
+  }
+  settings.optionsFailure = true;
+  await send([], { steer: true });
+  assert.equal(sent.at(-1).delivery, "queue-if-active");
 });

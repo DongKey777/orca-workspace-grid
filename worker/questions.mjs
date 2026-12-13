@@ -97,8 +97,14 @@ function blocking(item) {
         ...(validText(option.preview) ? { preview: option.preview } : {}),
       });
     }
+    const input = q.freeTextQuestionId && q.freeTextInput;
     questions.push({
       title: q.question,
+      ...(input?.allowEmpty === true ? { allowEmpty: true } : {}),
+      ...(input?.multiline === true ? { multiline: true } : {}),
+      ...(validText(input?.placeholder) ? { placeholder: input.placeholder } : {}),
+      ...(validText(input?.initialValue) ? { initialValue: input.initialValue } : {}),
+      ...(q.freeTextQuestionId && !input?.typedValue ? { allowFiles: true } : {}),
       options,
       multi: q.multiSelect === true,
       allowText: !!q.freeTextQuestionId,
@@ -125,17 +131,20 @@ function waitingAsync(page, skipped) {
   );
   const calls = new Set();
   let contributions = [];
-  for (const item of page.items) {
+  let answerPending = false;
+  for (const item of page.items.slice(-200)) {
     if (item.agentId != null) continue;
     const b = item.body;
     if (b.kind === "message" && b.role === "user" && b.from?.kind !== "agent" && !b.command) {
       const send = submissions.get(item.itemId);
-      if (send?.dispatchState === "rejected" || send?.notAnswered) continue;
+      if (returned(send, page.working)) continue;
       if (send?.dispatchState === "pending" || send?.dispatchState === "unknown") {
         queued.push(queuedText(b));
+        if (contributions.length && !send.queuedMessageId) answerPending = true;
         continue;
       }
       contributions = [];
+      answerPending = false;
       calls.clear();
     }
     if (
@@ -143,6 +152,7 @@ function waitingAsync(page, skipped) {
       (b.kind === "message" && b.role === "system" && queuedText(b) === "Conversation interrupted")
     ) {
       contributions = [];
+      answerPending = false;
       calls.clear();
     }
     const blocks =
@@ -153,6 +163,7 @@ function waitingAsync(page, skipped) {
       if (!questions || (block.callId && calls.has(block.callId))) continue;
       if (block.callId) calls.add(block.callId);
       contributions.push({ item, questions, callId: block.callId });
+      answerPending = false;
     }
     if (
       item.itemId === page.asyncQuestionsSkippedThrough ||
@@ -162,12 +173,23 @@ function waitingAsync(page, skipped) {
     )
       contributions = [];
   }
-  return contributions.filter(
-    ({ questions }) =>
-      !questions.some((q) => {
-        const prefix = quote(q.title);
-        return queued.some((text) => text.startsWith(prefix) || text.includes("\n\n" + prefix));
-      }),
+  return {
+    answerPending,
+    contributions: contributions.filter(
+      ({ questions }) =>
+        !questions.some((q) => {
+          const prefix = quote(q.title);
+          return queued.some((text) => text.startsWith(prefix) || text.includes("\n\n" + prefix));
+        }),
+    ),
+  };
+}
+
+function returned(row, working) {
+  return (
+    row?.dispatchState === "rejected" ||
+    !!row?.notAnswered ||
+    (row?.dispatchState === "unknown" && working === false)
   );
 }
 
@@ -189,7 +211,7 @@ function current(target, page, skipped) {
     page.epoch,
   ]);
   const first = page.actionablePromptIds[0];
-  let contributions, rows;
+  let contributions, rows, answerPending;
   if (first !== undefined) {
     // An approval is never an answerable question, even if its title looks like one.
     const item = page.items.find((row) => row.itemId === first && row.agentId == null);
@@ -197,7 +219,7 @@ function current(target, page, skipped) {
     if (!prompt) return;
     rows = prompt.rows;
     contributions = [{ item, questions: prompt.questions }];
-  } else contributions = waitingAsync(page, skipped);
+  } else ({ contributions, answerPending } = waitingAsync(page, skipped));
   if (
     !contributions.length ||
     contributions.some(
@@ -213,11 +235,18 @@ function current(target, page, skipped) {
   const questions = contributions.flatMap((c) => c.questions);
   if (questions.length > 32 || Buffer.byteLength(JSON.stringify(questions)) > 128 * 1024) return;
   const stamps = contributions.map(({ item, callId }) => [item.itemId, item.revision, callId]);
-  const key = hash([scope, page.fence, kind, stamps, rows ?? questions]);
-  return { scope, card: { key, kind, questions }, rows, item: contributions.at(-1).item };
+  // Fencing invalidates a stale write, but a reconnect cannot authorize a second delivery.
+  const occurrence = hash([scope, kind, stamps, rows ?? questions]);
+  const key = hash([occurrence, page.fence]);
+  return {
+    occurrence,
+    card: { key, kind, questions, ...(answerPending ? { pending: true } : {}) },
+    rows,
+    item: contributions.at(-1).item,
+  };
 }
 
-function answerFields(prompt, answers) {
+function answerFields(prompt, answers, resolveFiles) {
   const {
     item,
     rows,
@@ -230,7 +259,7 @@ function answerFields(prompt, answers) {
       picks = value?.selected;
     if (
       !Array.isArray(picks) ||
-      Object.keys(value).some((k) => !["selected", "other"].includes(k)) ||
+      Object.keys(value).some((k) => !["selected", "other", "attachments"].includes(k)) ||
       (!q.multi && picks.length > 1) ||
       picks.some((n) => !Number.isInteger(n) || n < 0 || n >= q.options.length) ||
       new Set(picks).size !== picks.length ||
@@ -238,16 +267,33 @@ function answerFields(prompt, answers) {
     )
       refuse();
     const selected = [...picks].sort((a, b) => a - b);
-    const other = value.other?.trim();
-    if (other && (!q.allowText || (rows && !q.multi && selected.length))) refuse();
-    if (!other && !selected.length && !q.skippable) refuse();
-    if (other || selected.length) answered = true;
+    const other = q.allowEmpty ? value.other : value.other?.trim();
+    const typed = other !== undefined && (!!other || q.allowEmpty);
+    if (typed && (!q.allowText || (rows && !q.multi && selected.length))) refuse();
+    let attachments;
+    if (value.attachments !== undefined) {
+      const tokens = value.attachments;
+      if (
+        !q.allowFiles ||
+        !Array.isArray(tokens) ||
+        !tokens.length ||
+        tokens.length > 10 ||
+        !tokens.every(validID) ||
+        new Set(tokens).size !== tokens.length ||
+        !resolveFiles
+      )
+        refuse();
+      attachments = resolveFiles(tokens).map((file) => file.path);
+    }
+    if (!typed && !selected.length && !attachments && !q.skippable) refuse();
+    if (typed || selected.length || attachments) answered = true;
     if (rows) {
       const row = rows[i];
       return {
         questionId: row.id,
         optionIds: selected.map((index) => row.options[index].id),
-        ...(other ? { other } : {}),
+        ...(typed ? { other } : {}),
+        ...(attachments ? { attachments } : {}),
       };
     }
     const labels = selected.map((index) => q.options[index].label);
@@ -262,7 +308,7 @@ function answerFields(prompt, answers) {
   return { body: { kind: "message", role: "user", blocks: [{ type: "text", text }] } };
 }
 
-export function createQuestions(call, targetFor, tail, storage) {
+export function createQuestions(call, targetFor, tail, storage, resolveUploads) {
   const storageKey = "grid.questions.dismissed.v1";
   const skipped = new Map(),
     settled = new Map(),
@@ -282,10 +328,101 @@ export function createQuestions(call, targetFor, tail, storage) {
     .catch(() => {});
   let persisting = Promise.resolve();
   const slot = (caller, id) => JSON.stringify([caller, id]);
+  // The host may return a queued answer under a new ID when it hands it over.
+  // A late rejection restores the form; an unconfirmed write never auto-replays.
+  function release(prompt, page) {
+    const previous = settled.get(prompt.occurrence);
+    if (!previous) return true;
+    if (previous.permanent || previous.inFlight) return false;
+    const id = previous.clientMessageId;
+    const submission = page.submissions?.findLast(
+      (s) => s.clientMessageId === id || s.queuedMessageId === id,
+    );
+    const queued = page.queuedMessages?.some((q) => q.messageId === id);
+    if (queued) previous.queued = true;
+    const removed = previous.queued && !queued && page.queuedMessages !== undefined;
+    const retry = submission
+      ? returned(submission, page.working)
+      : removed || (previous.unconfirmed && (page.working === false || prompt.rows));
+    return !!retry && !queued;
+  }
+
+  const prefixes = new Map();
+  // A subscription may start with a shorter snapshot than a dispatch check.
+  // Keep only older, still relevant question blocks, never tool outputs or chat text.
+  async function complete(target, page) {
+    if (
+      !page.hasOlder ||
+      page.items.length >= 200 ||
+      page.actionablePromptIds?.length ||
+      !page.items[0]?.itemId ||
+      page.items.some(
+        (row) =>
+          row.agentId == null &&
+          row.body?.kind === "message" &&
+          row.body.role === "user" &&
+          !row.body.command &&
+          row.body.from?.kind !== "agent",
+      )
+    )
+      return page;
+    const start = page.items[0].itemId;
+    const key = hash([target.runtimeId, page.sessionId, page.epoch, page.fence, start]);
+    if (!prefixes.has(key)) {
+      const read = tail(call, target, 200)
+        .then((earlier) => {
+          if (earlier.epoch !== page.epoch || earlier.fence !== page.fence) return [];
+          const at = earlier.items.findIndex((row) => row.itemId === start);
+          if (at < 1) return [];
+          const { contributions } = waitingAsync(
+            { ...earlier, items: earlier.items.slice(0, at), queuedMessages: [] },
+            skipped,
+          );
+          if (Buffer.byteLength(JSON.stringify(contributions.map((c) => c.questions))) > 128 * 1024)
+            return [];
+          return contributions.map(({ item, questions, callId }) => ({
+            itemId: item.itemId,
+            revision: item.revision,
+            shortened: item.shortened,
+            distance: at - earlier.items.indexOf(item),
+            body: {
+              kind: "tool-call",
+              name: "request_user_input_async",
+              callId,
+              input: {
+                questions: questions.map((q) => ({
+                  title: q.title,
+                  options: q.options.map((o) => o.label),
+                })),
+              },
+            },
+          }));
+        })
+        .catch(() => {
+          prefixes.delete(key);
+          return [];
+        });
+      if (prefixes.size >= 16) prefixes.delete(prefixes.keys().next().value);
+      prefixes.set(key, read);
+    }
+    const older = (await prefixes.get(key)).filter(
+      (row) => row.distance + page.items.length <= 200,
+    );
+    return older.length ? { ...page, items: [...older, ...page.items] } : page;
+  }
   async function view(target, page) {
     await ready;
-    const prompt = current(target, page, skipped);
-    if (prompt && settled.get(prompt.card.key) !== "accepted") return prompt.card;
+    if (page.queuedMessages?.length) {
+      const queued = new Set(page.queuedMessages.map((q) => q.messageId));
+      for (const operation of settled.values()) {
+        if (operation.sessionId === target.sessionId && queued.has(operation.clientMessageId))
+          operation.queued = true;
+      }
+    }
+    const prompt = current(target, await complete(target, page), skipped);
+    if (!prompt) return;
+    if (release(prompt, page)) return prompt.card;
+    if (settled.get(prompt.occurrence)?.unconfirmed) return { ...prompt.card, pending: true };
   }
   function grant(caller, data) {
     if (!caller) return;
@@ -303,7 +440,8 @@ export function createQuestions(call, targetFor, tail, storage) {
       !prompt ||
       prompt.card.key !== key ||
       grants.get(slot(caller, id)) !== key ||
-      settled.has(key)
+      prompt.card.pending ||
+      !release(prompt, page)
     )
       refuse("conflict");
     if (signal?.aborted) refuse("cancelled");
@@ -327,7 +465,11 @@ export function createQuestions(call, targetFor, tail, storage) {
         await persisting;
       }
     } else {
-      const fields = answerFields(prompt, input.answers);
+      const fields = answerFields(
+        prompt,
+        input.answers,
+        resolveUploads && ((tokens) => resolveUploads(id, target, caller, tokens)),
+      );
       const method = sync ? "agentSession.respondToQuestion" : "agentSession.send";
       const envelope = {
         sessionId,
@@ -339,27 +481,48 @@ export function createQuestions(call, targetFor, tail, storage) {
           fields,
         ),
       };
-      // A timeout can follow host acceptance. Never replay an unconfirmed write.
-      remember(settled, key, "uncertain");
-      const result = await call(runtimeId, method, { envelope, ...fields }, signal);
-      if (result?.ok === false) {
-        settled.delete(key);
-        refuse("conflict");
-      }
-      const val = result?.value;
-      if (
-        !result?.ok ||
-        (sync
-          ? val?.itemId !== prompt.item.itemId ||
+      const operation = {
+        sessionId,
+        clientMessageId: envelope.clientOperationId,
+        inFlight: true,
+        unconfirmed: true,
+      };
+      remember(settled, prompt.occurrence, operation);
+      try {
+        const result = await call(runtimeId, method, { envelope, ...fields }, signal);
+        if (result?.ok === false) {
+          settled.delete(prompt.occurrence);
+          refuse("conflict");
+        }
+        const val = result?.value;
+        if (!result?.ok) refuse("action_failed");
+        if (sync) {
+          if (
+            val?.itemId !== prompt.item.itemId ||
             !Number.isSafeInteger(val.revision) ||
             val.revision <= prompt.item.revision ||
             val.resolution?.state !== "resolved"
-          : !validText(val?.clientMessageId) ||
-            !["pending", "accepted"].includes(val.submission?.dispatchState))
-      )
-        refuse("action_failed");
+          )
+            refuse("action_failed");
+          operation.permanent = true;
+        } else {
+          if (!validText(val?.clientMessageId)) refuse("action_failed");
+          operation.clientMessageId = val.clientMessageId;
+          if (returned(val.submission, page.working)) {
+            settled.delete(prompt.occurrence);
+            refuse("action_failed");
+          }
+          if (val.queued?.state === "waiting" && validText(val.queued.messageId)) {
+            operation.clientMessageId = val.queued.messageId;
+            operation.queued = true;
+          } else if (!["pending", "accepted"].includes(val.submission?.dispatchState))
+            refuse("action_failed");
+        }
+        operation.unconfirmed = false;
+      } finally {
+        operation.inFlight = false;
+      }
     }
-    remember(settled, key, "accepted");
     return { accepted: true };
   }
   function answer(input, signal, caller) {
@@ -379,9 +542,7 @@ export function createQuestions(call, targetFor, tail, storage) {
       if (prior.digest !== digest) refuse("conflict");
       return prior.promise;
     }
-    if (settled.get(key) === "uncertain") refuse("action_failed");
-    if (pending.has(id) || settled.has(key) || grants.get(slot(caller, id)) !== key)
-      refuse("conflict");
+    if (pending.has(id) || grants.get(slot(caller, id)) !== key) refuse("conflict");
     pending.add(id);
     const promise = dispatch(input, signal, caller).finally(() => pending.delete(id));
     remember(attempts, nonce, { digest, promise });

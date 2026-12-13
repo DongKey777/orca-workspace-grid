@@ -1,5 +1,6 @@
 import { assert, test } from "orca/testing";
 import { createHash, randomUUID } from "node:crypto";
+import { createQuestions } from "./questions.mjs";
 import { createGrid } from "./grid.mjs";
 import { fingerprint } from "./queue-model.mjs";
 import { mergeEvent } from "./stream.mjs";
@@ -75,7 +76,10 @@ function fixture(storage) {
       if (method === "agentSession.send")
         return {
           ok: true,
-          value: { clientMessageId: "accepted", submission: { dispatchState: "pending" } },
+          value: state.receipt ?? {
+            clientMessageId: "accepted",
+            submission: { dispatchState: "pending" },
+          },
         };
       if (method === "agentSession.skipAsyncQuestions") return { ok: true };
       if (method === "agentSession.respondToQuestion")
@@ -375,4 +379,166 @@ test("resolved choices show the label and cannot be answered again", async () =>
   const result = await read();
   assert.equal(result.question, undefined);
   assert.equal(result.entries[0].receipt, "계속");
+});
+
+test("only confirmed rejection or the end of an uncertain send restores the async answer", async () => {
+  for (const state of ["rejected", "unknown"]) {
+    const f = fixture();
+    const q = (await f.read()).question;
+    await f.answer(q.key);
+    f.page.submissions = [{ clientMessageId: "accepted", dispatchState: "pending" }];
+    assert.equal((await f.read()).question, undefined);
+    f.page.submissions[0].dispatchState = state;
+    if (state === "unknown") {
+      assert.equal((await f.read()).question, undefined);
+      f.page.working = false;
+    }
+    assert.equal((await f.read()).question.key, q.key);
+    assert.equal(f.writes.length, 1);
+    await f.answer(q.key);
+    assert.equal(f.writes.length, 2);
+  }
+});
+
+test("a lost response stays guarded during the turn and recovers after it ends", async () => {
+  const f = fixture();
+  const q = (await f.read()).question;
+  f.state.timeout = true;
+  await assert.rejects(f.answer(q.key));
+  f.state.timeout = false;
+  assert.equal((await f.read()).question.pending, true);
+  await assert.rejects(f.answer(q.key));
+  assert.equal(f.writes.length, 1);
+  f.page.working = false;
+  assert.equal((await f.read()).question.pending, undefined);
+  await f.answer(q.key);
+  assert.equal(f.writes.length, 2);
+});
+test("a queued answer returns on withdrawal but stays held after a successful handoff", async () => {
+  for (const handoff of [false, true]) {
+    const f = fixture();
+    const key = (await f.read()).question.key;
+    f.state.receipt = {
+      clientMessageId: "queued",
+      queued: { messageId: "queued", state: "waiting" },
+    };
+    await f.answer(key);
+    f.page.queuedMessages = [
+      {
+        messageId: "queued",
+        state: "waiting",
+        position: 0,
+        body: message("user", "> 문서를 포함할까요? 공개 범위를 선택하세요.\n\n공개"),
+      },
+    ];
+    assert.equal((await f.read()).question, undefined);
+    f.page.queuedMessages = [];
+    if (handoff)
+      f.page.submissions = [
+        { clientMessageId: "new", queuedMessageId: "queued", dispatchState: "accepted" },
+      ];
+    assert.equal((await f.read()).question?.key, handoff ? undefined : key);
+    assert.equal(f.writes.length, 1);
+  }
+});
+test("a pending ordinary human message disables a second answer until delivery settles", async () => {
+  const f = fixture();
+  f.page.items.push(item("orca:pending", message("user", "separate answer")));
+  f.page.submissions = [{ clientMessageId: "pending", dispatchState: "pending" }];
+  const q = (await f.read()).question;
+  assert.equal(q.pending, true);
+  await assert.rejects(f.answer(q.key));
+  f.page.submissions[0].dispatchState = "rejected";
+  assert.equal((await f.read()).question.pending, undefined);
+  await f.answer(q.key);
+  assert.equal(f.writes.length, 1);
+});
+
+test("a short live snapshot and a 200-row validation tail agree on the same unanswered set", async () => {
+  const f = fixture();
+  f.page.items.push(
+    ...Array.from({ length: 100 }, (_, i) => item("tick" + i, { kind: "status", text: "tick" })),
+    item("next", { kind: "tool-call", ...asyncCall([{ title: "두 번째", options }], "second") }),
+  );
+  f.state.live = { ...f.page, hasOlder: true, items: f.page.items.slice(-100) };
+  const q = (await f.read()).question;
+  assert.deepEqual(
+    q.questions.map((v) => v.title),
+    [title, "두 번째"],
+  );
+  await f.answer(q.key, [{ selected: [] }, { selected: [1] }]);
+  assert.equal(f.writes.length, 1);
+  assert.equal(f.writes[0].params.body.blocks[0].text, "> 두 번째\n\n비공개");
+});
+
+test("blocking free-text rules preserve optional whitespace and reject a fabricated upload", async () => {
+  for (const other of ["", "  leading\n  "]) {
+    const f = fixture(),
+      row = blocking();
+    row.body.options = [];
+    row.body.freeTextQuestionId = "notes";
+    row.body.freeTextInput = {
+      allowEmpty: true,
+      multiline: true,
+      initialValue: "기본",
+      placeholder: "메모",
+      typedValue: true,
+    };
+    f.page.items = [row];
+    f.page.actionablePromptIds = [row.itemId];
+    const q = (await f.read()).question;
+    assert.equal(q.questions[0].allowEmpty, true);
+    assert.equal(q.questions[0].multiline, true);
+    assert.equal(q.questions[0].initialValue, "기본");
+    assert.equal(q.questions[0].placeholder, "메모");
+    assert.equal(q.questions[0].allowFiles, undefined);
+    await assert.rejects(f.answer(q.key, [{ selected: [], attachments: ["fake"] }]));
+    await f.answer(q.key, [{ selected: [], other }]);
+    assert.deepEqual(f.writes[0].params.answers, [{ questionId: "notes", optionIds: [], other }]);
+  }
+});
+
+test("a file answer uses only verified attachments from the current session and panel", async () => {
+  const f = fixture(),
+    row = blocking();
+  row.body.freeTextQuestionId = "answer";
+  f.page.items = [row];
+  f.page.actionablePromptIds = [row.itemId];
+  const target = { runtimeId: "host", sessionId, agent: "codex", worktreeId: "project" };
+  const calls = [];
+  const service = createQuestions(
+    async (_runtime, _method, params) => {
+      calls.push(params);
+      return {
+        ok: true,
+        value: { itemId: row.itemId, revision: 2, resolution: { state: "resolved" } },
+      };
+    },
+    async () => target,
+    async () => f.page,
+    undefined,
+    (owner, host, panel, parts) => {
+      assert.equal(owner, id);
+      assert.equal(host, target);
+      assert.equal(panel, "panel");
+      assert.deepEqual(parts, ["token"]);
+      return [{ path: "/example/upload.txt" }];
+    },
+  );
+  const q = await service.view(target, f.page);
+  service.grant("panel", { id, question: q });
+  await service.answer(
+    {
+      id,
+      key: q.key,
+      action: "answer",
+      nonce: randomUUID(),
+      answers: [{ selected: [], attachments: ["token"] }],
+    },
+    undefined,
+    "panel",
+  );
+  assert.deepEqual(calls[0].answers, [
+    { questionId: "answer", optionIds: [], attachments: ["/example/upload.txt"] },
+  ]);
 });

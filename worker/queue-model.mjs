@@ -1,3 +1,4 @@
+import { isSteeringMessage } from "./steer.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { stripSentImagePromptMarkers } from "./image-markers.mjs";
 import { splitFiles } from "./file-refs.mjs";
@@ -143,7 +144,7 @@ export function cardsFor(
       if (message.state === "returned") return true;
       if (submitted.has(message.messageId)) return false;
       if (message.paused || queuePaused) return true;
-      if (message.steers && agentWorking) return false;
+      if (isSteeringMessage(message, agentWorking, queuePaused)) return false;
       return !["bot-created", "card-answer", "took-over"].includes(message.body?.origin);
     })
     .sort((a, b) => a.position - b.position)
