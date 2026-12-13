@@ -18,6 +18,8 @@ REQUIRED = {
     "editor/monaco-local.mjs", "editor/monaco-assets.mjs", "editor/monaco-local.d.mts",
     "editor/rich-local.mjs", "editor/rich-local.d.mts",
     "MONACO-NOTICES.txt", "RICH-NOTICES.txt",
+    "worker/entry.mjs", "editor/md-math.mjs", "editor/md-diagram.mjs", "MD-NOTICES.txt",
+    "editor/md-math.d.mts", "editor/md-diagram.d.mts",
     "worker/main.mjs", "worker/stream-runtime.mjs", "worker/stream-text.mjs",
 }
 OPTIONAL = {"STREAMING.md", "SECURITY.md"}

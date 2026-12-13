@@ -8,3 +8,5 @@ editor/monaco-local.mjs -text -whitespace linguist-generated=true
 editor/monaco-assets.mjs -text -whitespace linguist-generated=true
 editor/monaco-local.d.mts -text -whitespace linguist-generated=true
 editor/rich-local.mjs -text -whitespace linguist-generated=true
+worker/entry.mjs -text -whitespace linguist-generated=true
+editor/md-*.mjs -text -whitespace linguist-generated=true
