@@ -4,9 +4,10 @@ const known = new Set(["working", "monitoring", "blocked", "waiting", "idle", "u
 const text = (value, max) => (typeof value === "string" ? value.trim().slice(0, max) : "");
 
 function state(row) {
-  if (row.outcome === "failed") return "failed";
-  if (row.outcome === "cancelled") return "stopped";
-  if (row.outcome === "succeeded" || row.state === "done") return "completed";
+  if (row.outcome === "failed" || row.state === "failed") return "failed";
+  if (row.outcome === "cancelled" || row.state === "stopped") return "stopped";
+  if (row.outcome === "succeeded" || row.state === "completed") return "completed";
+  if (row.membership === "settled" || row.state === "done") return "idle";
   return known.has(row.state) ? row.state : "unverifiable";
 }
 
@@ -39,6 +40,8 @@ export function workerList(page, roster) {
       commands.add("codex-command:primary:" + encodeURIComponent(item.body.callId.toWellFormed()));
   }
   const result = new Map();
+  // The native dock breaks same-millisecond ties by host ID. Only expose its rank.
+  const hostIds = new Map();
   for (const row of rows) {
     if (!row || typeof row.id !== "string" || !row.id) continue;
     const id = row.providerId || row.id;
@@ -46,6 +49,7 @@ export function workerList(page, roster) {
     const kind = row.kind === "agent" ? "agent" : "task";
     const info = kind === "agent" ? (roster.get(id) ?? roster.get(row.id)) : undefined;
     const key = info?.key ?? createHash("sha256").update(String(id)).digest("hex");
+    hostIds.set(key, row.id);
     const description = text(row.description, 240);
     const label =
       info?.label ||
@@ -54,6 +58,7 @@ export function workerList(page, roster) {
       (kind === "agent" ? "하위 에이전트" : "명령");
     const detail = text(row.lastMessage, 220) || (description !== label && description);
     const startedAt = row.firstObservedAt ?? row.startedAt;
+    const changedAt = row.settledAt ?? row.observedAt ?? startedAt;
     result.set(key, {
       key,
       kind,
@@ -61,10 +66,19 @@ export function workerList(page, roster) {
       state: state(row),
       membership: row.membership === "settled" ? "settled" : "live",
       ...(detail ? { detail } : {}),
+      ...(Number.isSafeInteger(changedAt) ? { changedAt } : {}),
       ...(Number.isSafeInteger(startedAt) ? { startedAt } : {}),
       ...(Number.isSafeInteger(row.settledAt) ? { settledAt: row.settledAt } : {}),
     });
     if (result.size >= 128) break;
   }
+  const ordered = [...result.values()].sort((a, b) => {
+    const left = hostIds.get(a.key),
+      right = hostIds.get(b.key);
+    return left < right ? -1 : left > right ? 1 : 0;
+  });
+  ordered.forEach((entry, order) => {
+    entry.order = order;
+  });
   return [...result.values()];
 }

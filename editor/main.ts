@@ -1,4 +1,4 @@
-import { createWorkerDock, workerDockCss } from "./worker-dock";
+import { createWorkerDock, workerDockCss, refreshWorkerClocks } from "./worker-dock";
 import { createSlash, slashCss } from "./slash";
 import { createFind, findCss } from "./find";
 import { restoreChat, backUpChat, flushChat } from "./chat-recovery";
@@ -2036,7 +2036,11 @@ async function tick() {
   if (muted) return;
   if (!document.hidden && valid) {
     sharedLayout?.resume();
-    for (const c of cells) if (!c.node.hidden) refreshElapsed(c.stream);
+    for (const c of cells) {
+      if (c.node.hidden) continue;
+      refreshElapsed(c.stream);
+      refreshWorkerClocks(c.body);
+    }
     if (Date.now() - lastList >= (online ? 3500 : 12000)) void poll();
     else for (const c of cells) void c.refresh();
   }

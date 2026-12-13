@@ -1,3 +1,4 @@
+import { workerBreakdown } from "./agent-counts";
 import { glyph } from "./glyph";
 import { element } from "./markdown";
 
@@ -17,6 +18,8 @@ export type WorkerItem = {
     | "unverifiable";
   membership?: "live" | "settled";
   detail?: string;
+  changedAt?: number;
+  order?: number;
   startedAt?: number;
   settledAt?: number;
 };
@@ -28,7 +31,7 @@ const status = {
   blocked: "코디네이터 대기 중",
   idle: "유휴",
   completed: "완료",
-  stopped: "중지됨",
+  stopped: "예기치 않게 중지됨",
   failed: "실패",
   unverifiable: "상태를 확인할 수 없음",
 };
@@ -57,6 +60,35 @@ export function workerLabel(workers: WorkerItem[]) {
     .join(" · ");
 }
 
+function changedAt(w: WorkerItem) {
+  return w.changedAt ?? w.settledAt ?? w.startedAt;
+}
+
+export function compareWorkers(a: WorkerItem, b: WorkerItem) {
+  if (a.kind !== b.kind) return a.kind === "agent" ? -1 : 1;
+  return (
+    priority(a) - priority(b) ||
+    (changedAt(b) ?? 0) - (changedAt(a) ?? 0) ||
+    (a.order ?? Infinity) - (b.order ?? Infinity) ||
+    (a.key === b.key ? 0 : a.key < b.key ? -1 : 1)
+  );
+}
+
+export function workerTime(at: number, now = Date.now()) {
+  const minutes = Math.floor((now - at) / 60000);
+  if (minutes < 1) return "지금";
+  if (minutes < 60) return minutes + "분";
+  if (minutes < 1440) return Math.floor(minutes / 60) + "시간";
+  return Math.floor(minutes / 1440) + "일";
+}
+
+export function refreshWorkerClocks(container: HTMLElement) {
+  for (const clock of container.querySelectorAll<HTMLElement>(".worker-clock[data-at]")) {
+    const text = workerTime(Number(clock.dataset.at));
+    if (clock.textContent !== text) clock.textContent = text;
+  }
+}
+
 let dockId = 0;
 export function createWorkerDock(stream: HTMLElement) {
   const node = element("div", "worker-dock");
@@ -67,6 +99,8 @@ export function createWorkerDock(stream: HTMLElement) {
   let scope: string | undefined;
   let workers: WorkerItem[] = [];
   let drawn = "";
+  const breakdown = element("div", "worker-breakdown");
+  const list = element("div", "worker-rows");
 
   node.hidden = true;
   node.dataset.workerDockFloat = "";
@@ -80,7 +114,7 @@ export function createWorkerDock(stream: HTMLElement) {
     dot.style.animationDelay = ((Math.floor(i / 3) + (i % 3)) * 2000) / 7.5 + "ms";
     dots.append(dot);
   }
-  mark.append(dots);
+  mark.append(dots, glyph("M5 6l6 6-6 6m8 0h7", "worker-terminal"));
   title.dataset.workerDockPillTitle = "";
   pill.append(mark, title, glyph("m6 15 6-6 6 6", "worker-arrow"));
   card.id = "worker-list-" + ++dockId;
@@ -88,6 +122,7 @@ export function createWorkerDock(stream: HTMLElement) {
   card.setAttribute("role", "region");
   card.hidden = true;
   pill.setAttribute("aria-controls", card.id);
+  card.append(breakdown, list);
   node.append(pill, card);
 
   function findAgent(key: string) {
@@ -108,43 +143,76 @@ export function createWorkerDock(stream: HTMLElement) {
     target.scrollIntoView({ block: "center", inline: "nearest" });
   }
   function draw() {
-    // Keep focus and pointer targets stable while unrelated transcript text streams.
+    // Avoid replacing a user's selection on every text chunk.
+    const targets = new Set(
+      [...stream.querySelectorAll<HTMLElement>("details.agent-log[data-agent]")].map(
+        (e) => e.dataset.agent,
+      ),
+    );
     const signature = JSON.stringify(
-      workers.map(({ key, label, state, kind, detail }) => [
-        key,
-        label,
-        state,
-        kind,
-        detail,
-        kind === "agent" && !!findAgent(key),
+      workers.map((w) => [
+        w.key,
+        w.label,
+        w.state,
+        w.kind,
+        w.detail,
+        w.membership,
+        changedAt(w),
+        targets.has(w.key),
       ]),
     );
     if (drawn === signature) return;
     drawn = signature;
-    const selected = card.contains(document.activeElement)
+    const selected = list.contains(document.activeElement)
       ? (document.activeElement as HTMLElement).dataset.workerDockRow
       : undefined;
-    const rows = workers.map((worker) => {
+    const scroll = list.scrollTop;
+    const mixed = workers.some((w) => w.kind === "agent") && workers.some((w) => w.kind === "task");
+    const rows: HTMLElement[] = [];
+    let group: WorkerItem["kind"] | undefined;
+    for (const worker of workers) {
+      const kind = worker.kind === "agent" ? "서브에이전트" : "백그라운드 명령";
+      if (mixed && group !== worker.kind) {
+        const heading = element("div", "worker-heading", kind);
+        heading.dataset.workerDockGroupLabel = "";
+        rows.push(heading);
+        group = worker.kind;
+      }
       const row = element("button", "worker-row");
       row.type = "button";
       row.dataset.workerDockRow = worker.key;
       row.dataset.state = worker.state;
-      const label = element("span", "clip", worker.label);
-      const icon =
-        worker.kind === "agent"
-          ? "M6 8h12a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2ZM8 4h4v4M9 13v2m6-2v2M2 14h2m16 0h2"
-          : "M3 4h18v16H3z M7 9l3 3-3 3 M13 15h4";
-      row.append(glyph(icon), label, element("span", "worker-state", status[worker.state]));
-      if (worker.detail) row.append(element("span", "worker-detail clip", worker.detail));
-      row.title = [worker.label, worker.detail].filter(Boolean).join("\n");
-      row.disabled = worker.kind !== "agent" || !findAgent(worker.key);
+      row.dataset.kind = worker.kind;
+      const running = priority(worker) === 1;
+      const state = status[worker.state];
+      const indicator = element("span", "worker-indicator");
+      indicator.setAttribute("aria-hidden", "true");
+      indicator.dataset.level = ["failed", "running", "waiting", "done"][priority(worker)];
+      row.append(indicator, element("span", "worker-name clip", worker.label));
+      if (!running) row.append(element("span", "worker-state clip", state));
+      const at = changedAt(worker);
+      if (at !== undefined && Number.isFinite(new Date(at).getTime())) {
+        const time = element("time", "worker-clock", workerTime(at));
+        time.dataset.at = String(at);
+        time.title = new Date(at).toLocaleString("ko-KR");
+        row.append(time);
+      }
+      row.title = [worker.label, state, worker.detail].filter(Boolean).join("\n");
+      row.setAttribute(
+        "aria-label",
+        [mixed && kind, worker.label, state, worker.detail].filter(Boolean).join(" · "),
+      );
+      row.disabled = worker.kind !== "agent" || !targets.has(worker.key);
       row.onclick = () => reveal(worker.key);
-      return row;
-    });
-    card.replaceChildren(...rows);
+      rows.push(row);
+    }
+    list.replaceChildren(...rows);
+    list.scrollTop = scroll;
     if (selected) {
-      const active = rows.find((r) => r.dataset.workerDockRow === selected && !r.disabled);
-      (active ?? pill).focus();
+      const active = rows.find(
+        (r) => r.dataset.workerDockRow === selected && r.matches("button:enabled"),
+      );
+      (active ?? pill).focus({ preventScroll: true });
     }
   }
   function outside(event: Event) {
@@ -153,7 +221,8 @@ export function createWorkerDock(stream: HTMLElement) {
   function close() {
     card.hidden = true;
     drawn = "";
-    card.replaceChildren();
+    list.replaceChildren();
+    list.scrollTop = 0;
     pill.setAttribute("aria-expanded", "false");
     document.removeEventListener("pointerdown", outside, true);
     document.removeEventListener("focusin", outside, true);
@@ -185,18 +254,16 @@ export function createWorkerDock(stream: HTMLElement) {
   function update(next: WorkerItem[], nextScope?: string) {
     if (scope !== nextScope || !next.length) close();
     scope = nextScope;
-    workers = [...next].sort(
-      (a, b) =>
-        priority(a) - priority(b) ||
-        (b.settledAt ?? b.startedAt ?? 0) - (a.settledAt ?? a.startedAt ?? 0),
-    );
+    workers = [...next].sort(compareWorkers);
     node.hidden = !workers.length;
     if (!workers.length) {
       title.textContent = "";
       pill.removeAttribute("aria-label");
+      pill.removeAttribute("title");
+      breakdown.textContent = "";
       return;
     }
-    const first = workers[0];
+    const first = workers.reduce((best, row) => (priority(row) < priority(best) ? row : best));
     title.textContent = workerLabel(workers);
     mark.dataset.state = ["failed", "working", "waiting", "completed"][priority(first)];
     const agents = workers.some((w) => w.kind === "agent");
@@ -206,8 +273,14 @@ export function createWorkerDock(stream: HTMLElement) {
         ? "서브에이전트 및 백그라운드 명령"
         : "서브에이전트"
       : "백그라운드 명령";
+    mark.classList.toggle("commands-only", !agents);
+    const counts = workerBreakdown(workers);
+    breakdown.hidden = workers.every((w) => priority(w) === 1);
+    breakdown.textContent = counts;
     card.setAttribute("aria-label", region);
-    pill.setAttribute("aria-label", title.textContent + ", 최근 작업 " + first.label);
+    card.setAttribute("aria-description", counts);
+    pill.setAttribute("aria-label", title.textContent + ", 최근: " + first.label);
+    pill.title = counts;
     if (!card.hidden) draw();
   }
   return { node, update, dispose: close };
@@ -221,21 +294,34 @@ export const workerDockCss = `
 .worker-dock .worker-arrow{width:12px;height:12px;color:var(--muted)}
 .worker-dock [aria-expanded=true] .worker-arrow{transform:rotate(180deg)}
 .worker-dock .worker-mark{display:grid;place-items:center;width:12px;height:12px;flex:none}
-.worker-dock .worker-dots{display:grid;grid-template-columns:repeat(3,2px);gap:1px;color:var(--orca-agent-working,#eba91e)}
+.worker-dock .worker-dots{display:grid;grid-template-columns:repeat(3,2px);gap:1px;color:var(--orca-agent-working,#c45100)}
 .worker-dock .worker-dots>span{background:currentColor;border-radius:1px;height:2px}
 @media(prefers-reduced-motion:no-preference){.worker-dock .worker-dots>span{animation:worker-dock-wave 2s ease-in-out both infinite}.worker-dock .worker-arrow{transition:transform .15s}}
 @keyframes worker-dock-wave{0%,60%,100%{opacity:.3}25%{opacity:.9}}
-.worker-dock .worker-mark:not([data-state=working]) .worker-dots{display:none}
-.worker-dock .worker-mark:not([data-state=working])::before{content:"";width:8px;height:8px;border-radius:50%;background:var(--muted)}
-.worker-dock .worker-mark[data-state=waiting]::before{background:var(--orca-agent-working,#eba91e)}
-.worker-dock .worker-mark[data-state=completed]::before{background:var(--success)}
-.worker-dock .worker-mark[data-state=failed]::before{background:var(--danger)}
-.worker-dock .worker-list{width:min(100%,36.25rem);max-height:312px;min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;padding:4px;box-shadow:0 5px 24px #0002}
-.worker-dock .worker-row{width:100%;display:grid;grid-template-columns:16px minmax(0,1fr) auto;gap:2px 8px;text-align:left;padding:8px}
+.worker-dock .worker-mark:not([data-state=working])>*,.worker-dock .worker-mark:not(.commands-only) .worker-terminal,.worker-dock .commands-only .worker-dots{display:none}
+.worker-dock .worker-terminal{width:12px;height:12px;color:var(--orca-agent-working,#c45100)}
+.worker-dock .worker-mark:not([data-state=working])::before,.worker-dock .worker-indicator{content:"";width:8px;height:8px;border-radius:50%;background:var(--muted)}
+.worker-dock .worker-mark[data-state=waiting]::before,.worker-dock .worker-indicator[data-level=waiting]{background:transparent;border:1.5px solid var(--muted)}
+.worker-dock .worker-mark[data-state=completed]::before,.worker-dock .worker-indicator[data-level=done]{background:var(--success)}
+.worker-dock .worker-mark[data-state=failed]::before,.worker-dock .worker-indicator[data-level=failed]{background:var(--danger)}
+.worker-dock .worker-list{display:flex;flex-direction:column;width:min(100%,36.25rem);max-height:312px;min-height:0;overflow:hidden;padding:6px;box-shadow:0 5px 24px #0002}
+.worker-dock .worker-breakdown{padding:5px 8px 7px;border-bottom:1px solid var(--line);line-height:17px;text-wrap:pretty;color:var(--muted);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.worker-dock .worker-rows{overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;min-height:0}
+.worker-dock .worker-heading{padding:4px 8px 4px 32px;color:var(--muted)}
+.worker-dock .worker-heading:not(:first-child){border-top:1px solid var(--line);padding-top:8px;margin-top:4px}
+.worker-dock .worker-row{width:100%;display:grid;grid-template-columns:12px minmax(0,1fr) auto;gap:0 10px;text-align:left;padding:6px 8px 6px 10px;align-items:center}
+.worker-dock .worker-row:has(.worker-state){padding-block:8px}
 .worker-dock .worker-row:disabled{opacity:1;cursor:default}
-.worker-dock :is(.worker-state,.worker-detail,.worker-row svg){color:var(--muted)}
-.worker-dock .worker-row[data-state=failed] .worker-state{color:var(--danger)}
-.worker-dock .worker-detail{grid-column:2/-1}
+.worker-dock .worker-indicator{justify-self:center}
+.worker-dock .worker-indicator[data-level=running]{width:10px;height:10px;color:var(--orca-agent-working,#c45100);background:none;border:1.5px solid color-mix(in srgb,currentColor 23%,transparent);border-right-color:currentColor}
+@media(prefers-reduced-motion:no-preference){.worker-dock .worker-indicator[data-level=running]{animation:worker-spin 1s linear infinite}}
+@keyframes worker-spin{to{transform:rotate(360deg)}}
+.worker-dock .worker-name{font-size:13px;line-height:20px;font-weight:500}
+.worker-dock .worker-row[data-kind=task] .worker-name{font:12px/20px var(--code-font)}
+.worker-dock .worker-clock,.worker-dock .worker-state{font-size:11px;color:var(--muted);line-height:16px}
+.worker-dock .worker-state{grid-row:2;grid-column:2/-1}
+.worker-dock .worker-clock{grid-row:1;grid-column:3;font-variant-numeric:tabular-nums}
+.worker-dock .worker-row[data-state=failed] .worker-state,.worker-dock .worker-row[data-state=stopped] .worker-state{color:var(--danger)}
 .body:has(>.worker-dock:not([hidden]))>.latest{bottom:36px}
 .body:has(>.worker-dock:not([hidden]))>.transcript{padding-bottom:calc(var(--step)*8 + 26px)}
 `;

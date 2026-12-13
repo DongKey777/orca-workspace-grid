@@ -214,6 +214,70 @@ function mockOrca({ saved, remembered, backups }) {
   };
 }
 
+async function workerCounts(page) {
+  const pane = page.locator('[data-slot="0"]');
+  const group = pane.locator(".agent-cluster");
+  const header = group.locator(":scope > summary");
+  const pill = pane.locator("[data-worker-dock-pill]");
+  async function update(states) {
+    await page.evaluate((states) => {
+      const roster = states.map((state, index) => ({
+        key: "review-" + index,
+        label: "검토 " + (index + 1),
+        state,
+        groupKey: "team",
+        startedAt: Date.now() - 3000,
+      }));
+      testGrid.timeline = {
+        version: states.join("/"),
+        state: "working",
+        entries: roster.map((agent, i) => ({
+          itemId: "launch-" + i,
+          kind: "subagent",
+          roster: [agent],
+        })),
+        workers: roster
+          .filter((agent) => agent.state === "working")
+          .map((agent) => ({ ...agent, kind: "agent" })),
+      };
+      testGrid.changed({ ids: [testGrid.liveId] });
+    }, states);
+  }
+  const states = Array.from({ length: 10 }, (_, i) => (i < 3 ? "working" : "completed"));
+  await update(states);
+  await header.filter({ hasText: "3개 작업 중" }).waitFor();
+  assert.match(await header.innerText(), /하위 에이전트 10개 시작\s*· 3개 작업 중/);
+  assert.equal(await pill.innerText(), "3개 실행 중");
+  await pill.click();
+  const rows = pane.locator("[data-worker-dock-row]");
+  assert.equal(await rows.count(), 3);
+  await rows.first().click();
+  assert.equal(await group.locator(".agent-log").count(), 10);
+  assert.equal(await group.locator(".agent-log[open]").count(), 1);
+  const tally = group.locator(".agent-totals");
+  assert.equal(await tally.innerText(), "전체 10개 · 3개 작업 중 · 7개 완료");
+  states[0] = "failed";
+  states[1] = "stopped";
+  await update(states);
+  await tally.filter({ hasText: "1개 실패" }).waitFor();
+  assert.equal(
+    await tally.innerText(),
+    "전체 10개 · 1개 작업 중 · 7개 완료 · 1개 실패 · 1개 중지됨",
+  );
+  assert.equal(await group.locator(".agent-log[open]").count(), 1);
+  assert.equal(await pill.innerText(), "1개 실행 중");
+  assert.match(await header.innerText(), /1개 작업 중 \+1개 실패/);
+  states[2] = "completed";
+  await update(states);
+  await pill.waitFor({ state: "hidden" });
+  assert.match(await header.innerText(), /하위 에이전트 10개 실행\s*· 1개 실패/);
+  assert.equal(await tally.innerText(), "전체 10개 · 8개 완료 · 1개 실패 · 1개 중지됨");
+  await update(Array(10).fill("completed"));
+  await header.filter({ hasText: "완료됨" }).waitFor();
+  assert.equal(await tally.innerText(), "전체 10개 · 10개 완료");
+  console.log("PASS ten agents, live dock subset, mixed outcomes and final totals");
+}
+
 async function mixedTimeline(page) {
   await page.evaluate(() => {
     const turn = "a".repeat(64);
@@ -668,6 +732,7 @@ async function run() {
     await page.getByText("누락 복구", { exact: true }).first().waitFor();
     console.log("PASS direct reply append without reread and recovery on a skipped revision");
     await mixedTimeline(page);
+    await workerCounts(page);
     await mount();
     await at(".stream-later").click();
     await at(".recent:visible").first().click();

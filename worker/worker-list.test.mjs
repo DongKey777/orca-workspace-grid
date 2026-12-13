@@ -176,3 +176,55 @@ test("live roster survives eviction, explicit removal and reset retire old data"
   });
   assert.equal(rosterFor(reset).size, 0);
 });
+
+test("an idle child is not a success and settled cancellations stay distinct from failures", () => {
+  const children = [
+    { id: "idle", kind: "agent", state: "done", membership: "live" },
+    { id: "uncertain", kind: "agent", state: "done", membership: "settled", outcome: "unknown" },
+    ...["failed", "cancelled", "succeeded"].map((outcome) => ({
+      id: outcome,
+      kind: "agent",
+      state: "done",
+      membership: "settled",
+      outcome,
+      settledAt: 15,
+    })),
+    {
+      id: "busy",
+      kind: "agent",
+      state: "working",
+      membership: "live",
+      firstObservedAt: 3,
+      observedAt: 7,
+    },
+  ];
+  const result = workerList(
+    { ...page, backgroundTasks: { state: "monitoring", children } },
+    new Map(),
+  );
+  assert.deepEqual(
+    result.map((row) => row.state),
+    ["idle", "idle", "failed", "stopped", "completed", "working"],
+  );
+  assert.equal(result[3].changedAt, 15);
+  assert.equal(result[5].changedAt, 7);
+  assert.deepEqual(result, JSON.parse(JSON.stringify(result)));
+});
+
+test("the dock preserves native tie ordering without forwarding host identifiers", () => {
+  const children = ["private-z", "private-a"].map((id) => ({
+    id,
+    kind: "agent",
+    state: "working",
+    observedAt: 2,
+  }));
+  const rows = workerList(
+    { ...page, backgroundTasks: { state: "monitoring", children } },
+    new Map(),
+  );
+  assert.deepEqual(
+    rows.map((row) => row.order),
+    [1, 0],
+  );
+  assert.doesNotMatch(JSON.stringify(rows), /private-/);
+});

@@ -29,6 +29,9 @@ function childInfo(value) {
     ...(value.model ? { model: string(value.model, 100) } : {}),
     ...(value.effort ? { effort: string(value.effort, 40) } : {}),
     ...(Number.isSafeInteger(value.startedAt) ? { startedAt: value.startedAt } : {}),
+    ...(Number.isSafeInteger(value.earlierRunsMs) && value.earlierRunsMs > 0
+      ? { earlierRunsMs: value.earlierRunsMs }
+      : {}),
     ...(Number.isSafeInteger(value.settledAt) ? { settledAt: value.settledAt } : {}),
     ...(value.agentType ? { type: string(value.agentType, 80) } : {}),
     ...(Number.isSafeInteger(value.tokens) && value.tokens >= 0 ? { tokens: value.tokens } : {}),

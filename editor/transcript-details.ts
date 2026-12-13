@@ -1,3 +1,4 @@
+import { agentSummary, agentStates, agentDuration, knownState } from "./agent-counts";
 import type { Entry } from "./transcript";
 import { element, markdown } from "./markdown";
 import { glyph } from "./glyph";
@@ -16,6 +17,7 @@ export type AgentInfo = {
   effort?: string;
   startedAt?: number;
   settledAt?: number;
+  earlierRunsMs?: number;
   background?: boolean;
 };
 type NativeDetail = { detail?: string; output?: string; text?: string; partial: boolean };
@@ -171,18 +173,8 @@ export function agentClusters(entries: Entry[]) {
   return byIndex;
 }
 
-const states: Record<string, string> = {
-  working: "작업 중",
-  idle: "유휴",
-  completed: "완료됨",
-  failed: "실패",
-  stopped: "중지됨",
-  unverifiable: "상태 확인 불가",
-};
-
 function agentState({ info, rows }: AgentGroup) {
-  const state = info?.state ?? rows.at(-1)?.agentState;
-  return state && Object.hasOwn(states, state) ? state : "unverifiable";
+  return knownState(info?.state ?? rows.at(-1)?.agentState);
 }
 
 function agentIcon(state: string) {
@@ -231,8 +223,13 @@ export function agentPanel(group: AgentGroup, open: boolean, context?: HistoryCo
   }
   header.append(actions);
   box.append(header);
-  header.title = ["하위 에이전트", label, states[state], facts].filter(Boolean).join(" · ");
-  header.setAttribute("aria-label", header.title);
+  header.title = label;
+  header.setAttribute(
+    "aria-label",
+    [label, agentStates[state], actions.querySelector("time")?.textContent]
+      .filter(Boolean)
+      .join(", "),
+  );
   const feed = element("div", "agent-feed");
   for (const row of rows) {
     const section = element("div", "agent-step");
@@ -267,23 +264,12 @@ export function agentPanel(group: AgentGroup, open: boolean, context?: HistoryCo
     markdown(result, info.result);
     feed.append(result);
   }
-  if (facts) feed.append(element("span", "agent-verb", facts));
-  if (!feed.childElementCount)
-    feed.append(element("div", "agent-step", "현재 기록에 표시할 대화가 없습니다."));
+  feed.append(
+    element("span", "agent-verb", [agentStates[state], facts].filter(Boolean).join(" · ")),
+  );
   box.append(feed);
   box.open = open;
   return box;
-}
-
-const warnings = ["failed", "stopped", "unverifiable"];
-
-function duration(ms: number) {
-  const seconds = Math.max(0, Math.floor(ms / 1000));
-  const minutes = Math.floor(seconds / 60);
-  const hours = Math.floor(minutes / 60);
-  return (
-    (hours ? hours + "h " : "") + (minutes ? (minutes % 60) + "m " : "") + (seconds % 60) + "s"
-  );
 }
 
 // Count simultaneous runs once and exclude gaps when no member was working.
@@ -295,7 +281,7 @@ function agentClock(groups: AgentGroup[]) {
     if (start === undefined || end === undefined) return;
     intervals.push([start, end]);
   }
-  let elapsed = 0;
+  let elapsed = groups.reduce((sum, g) => sum + (g.info?.earlierRunsMs ?? 0), 0);
   let through = 0;
   const clock = element("span", "agent-clock");
   for (const [start, end] of intervals.sort((a, b) => a[0] - b[0])) {
@@ -308,13 +294,13 @@ function agentClock(groups: AgentGroup[]) {
     elapsed += Math.max(0, end - from);
     through = Math.max(through, end);
   }
-  clock.textContent = " · " + duration(elapsed);
+  clock.textContent = " · " + agentDuration(elapsed);
   return clock;
 }
 
 export function refreshAgentClocks(container: HTMLElement) {
   for (const time of container.querySelectorAll<HTMLElement>(".agent-clock[data-start]")) {
-    const value = " · " + duration(Date.now() - Number(time.dataset.start));
+    const value = " · " + agentDuration(Date.now() - Number(time.dataset.start));
     if (time.textContent !== value) time.textContent = value;
   }
 }
@@ -329,32 +315,25 @@ export function agentCluster(
   const key = "group:" + (first.info?.groupKey ?? first.key);
   const box = element("details", "agent-log agent-cluster");
   box.dataset.agent = key;
-  const counts = new Map<string, number>();
-  for (const group of groups) {
-    const state = agentState(group);
-    counts.set(state, (counts.get(state) ?? 0) + 1);
-  }
-  const working = counts.has("working");
-  const warning = warnings.find((state) => counts.has(state));
-  const verdict = working ? "working" : (warning ?? (counts.has("idle") ? "idle" : "completed"));
-  const headline = "하위 에이전트 " + groups.length + "개 " + (working ? "시작" : "실행");
-  const count = (state: string) => counts.get(state) + "개 " + states[state];
-  const status = verdict === "completed" ? states.completed : count(verdict);
-  const alert = working && warning ? " +" + count(warning) : "";
+  const { headline, status, verdict, breakdown, parts } = agentSummary(groups.map(agentState));
   const header = element("summary");
   const title = element("span", "agent-cluster-title");
   title.append(
     element("span", "agent-name", headline),
     " ",
-    element("span", "agent-state", "· " + status + alert),
+    element("span", "agent-state", "· " + status),
   );
   const clock = agentClock(groups);
   if (clock) title.append(clock);
   const used = groups.flatMap(({ info }) => (info?.tokens !== undefined ? [info.tokens] : []));
-  if (used.length)
-    title.append(element("span", "agent-tokens", " · " + tokens(used.reduce((a, b) => a + b))));
+  const tokenCount = used.length ? tokens(used.reduce((a, b) => a + b)) : "";
+  if (tokenCount) title.append(element("span", "agent-tokens", " · " + tokenCount));
   header.append(agentIcon(verdict), title, glyph("m9 6 6 6-6 6", "agent-chevron"));
-  header.title = headline + " · " + status + alert;
+  header.title = [headline, status, tokenCount].filter(Boolean).join(", ");
+  header.setAttribute(
+    "aria-label",
+    [headline, breakdown, verdict === "working" && "실행 중"].filter(Boolean).join(", "),
+  );
   const members = element("div", "agent-members");
   const labels = new Set<string>();
   for (const group of groups) {
@@ -362,6 +341,11 @@ export function agentCluster(
     for (let i = 2; labels.has(label); i++) label = group.label + " " + i;
     labels.add(label);
     members.append(agentPanel({ ...group, label }, opened.has(group.key), context));
+  }
+  if (parts.length > 1 || verdict === "completed") {
+    const totals = element("div", "agent-totals", breakdown);
+    totals.setAttribute("role", "status");
+    members.append(totals);
   }
   box.append(header, members);
   box.open = opened.has(key);
@@ -483,6 +467,7 @@ export const transcriptDetailCss = `
 @container agent-header (min-width:28rem){.transcript .agent-tokens{display:inline}}
 .transcript .agent-members,.transcript .agent-feed{margin:var(--step) 0 0 calc(var(--step)*5)}
 .transcript .agent-members{display:flex;flex-direction:column;gap:var(--step)}
+.transcript .agent-totals{font-size:var(--secondary-size);line-height:1.6;color:var(--quiet);margin-left:calc(var(--step)*5);word-break:keep-all;font-variant-numeric:tabular-nums}
 .transcript .agent-feed{overflow:auto;scrollbar-width:thin;max-height:min(450px,48cqh)}
 .transcript .agent-step{color:var(--text);padding:5px 0;min-width:0}
 .transcript .agent-verb{color:var(--quiet);display:block;margin-bottom:2px;font-size:var(--secondary-size)}
