@@ -37,6 +37,7 @@ export function fileMenu(
   options: {
     html: boolean;
     attachment: boolean;
+    currentLink: () => HTMLButtonElement | undefined;
     info: () => Promise<FileInfo>;
     open: (target: FileDestination) => void;
     fail: (error: unknown) => void;
@@ -72,10 +73,10 @@ export function fileMenu(
     menu.remove();
     closeCurrent = undefined;
     anchor.removeAttribute("aria-expanded");
-    if (restore && anchor.isConnected) anchor.focus({ preventScroll: true });
+    if (restore) options.currentLink()?.focus({ preventScroll: true });
   };
   closeCurrent = () => close();
-  const current = () => !signal.aborted && anchor.isConnected && !!anchor.getClientRects().length;
+  const current = () => !signal.aborted && !!options.currentLink()?.getClientRects().length;
   const place = () => {
     const { offsetHeight: h, offsetWidth: w } = menu;
     menu.style.left = Math.max(8, Math.min(x, innerWidth - w - 8)) + "px";

@@ -1,3 +1,4 @@
+import { requestSlot, readWithRetry } from "./requests";
 import type { ImageRef } from "./images";
 
 // Each bridge response is capped at 1 MiB. Never combine segments from different reads.
@@ -16,11 +17,15 @@ async function load(ref: ImageRef, signal: AbortSignal): Promise<string> {
       type: string;
       total: number;
       content: string;
-    } = await orca.plugin.request(
-      "grid.image",
-      { key: ref.key, offset, ...(digest ? { digest } : {}) },
-      { timeoutMs: 16000 },
-    );
+    } = await readWithRetry(async () => {
+      await requestSlot();
+      signal.throwIfAborted();
+      return orca.plugin.request(
+        "grid.image",
+        { key: ref.key, offset, ...(digest ? { digest } : {}) },
+        { timeoutMs: 16000 },
+      );
+    });
     signal.throwIfAborted();
     if (
       part.key !== ref.key ||

@@ -14,6 +14,7 @@ export function fileHref(raw: string, source: "link" | "code" | "prose" | "tool"
   let path = href.replace(location, "");
   const position = path !== href;
   if (uri) path = path.slice(7);
+  if (/[?#]/.test(path)) return;
   try {
     path = decodeURIComponent(path);
   } catch {
@@ -21,7 +22,7 @@ export function fileHref(raw: string, source: "link" | "code" | "prose" | "tool"
   }
   if (
     !path ||
-    /[:?#\\\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]|\/\/|\/$/.test(path) ||
+    /[:\\\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]|\/\/|\/$/.test(path) ||
     path.split("/").includes("..") ||
     path.includes("/agent-session-attachments/")
   )
@@ -46,6 +47,9 @@ export function openFileError(error: unknown) {
   if (message === "file_outside") return "이 채팅의 작업 공간 안에 있는 파일만 열 수 있어요.";
   if (message === "file_missing") return "파일을 찾을 수 없어요. 경로를 확인하세요.";
   if (message === "file_unsupported") return "이 파일은 선택한 앱으로 열 수 없어요.";
+  if (code === "rate_limited") return "요청이 많아요. 잠시 후 파일을 다시 열어 주세요.";
+  if (code === "timeout") return "파일 확인 시간이 초과됐어요. 다시 열어 주세요.";
+  if (code === "unavailable") return "Orca에 연결한 뒤 파일을 다시 열어 주세요.";
   if (code === "conflict") return "대화가 바뀌었어요. 파일을 다시 선택하세요.";
   if (code === "not_permitted") return "이 Mac에서 실행 중인 채팅에서만 파일을 열 수 있어요.";
   if (code === "invalid_params") return "파일 경로나 줄 번호를 확인하세요.";

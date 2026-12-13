@@ -1,3 +1,4 @@
+import { readWithRetry } from "./requests";
 import { element as el, fileButton, markdown } from "./markdown";
 import { fileHref } from "./file-links";
 import { highlight } from "./syntax";
@@ -19,10 +20,14 @@ export type SideFile = {
 
 export async function loadSideFile(source: FileSource): Promise<SideFile> {
   if ("key" in source) {
-    const { text } = await orca.plugin.request("grid.preview", { key: source.key });
+    const { text } = await readWithRetry(() =>
+      orca.plugin.request("grid.preview", { key: source.key }),
+    );
     return { kind: "text", path: source.name, relative: source.name, text };
   }
-  const page = await orca.plugin.request("grid.openFile", { ...source, destination: "side" });
+  const page = await readWithRetry(() =>
+    orca.plugin.request("grid.openFile", { ...source, destination: "side" }),
+  );
   if (!("kind" in page)) throw Error("unavailable");
   return page;
 }

@@ -4,6 +4,8 @@ import { fileHref, openFileError } from "./file-links";
 test("markdown, code and prose keep local references with line positions", () => {
   for (const raw of [
     "file:///project/한글%20문서.md#L2C3",
+    "file:///src/%ED%95%9C%23.ts#L12C4",
+    "docs/a%3Fb.md",
     "./src/main.ts:8:4",
     "~/notes.md",
     "src/(main)/app.tsx",
@@ -34,6 +36,8 @@ test("unsafe and ambiguous links stay inert in the editor", () => {
     "bad\\a.md",
     "path/file.ts:0",
     "a.md#L0",
+    "a.md?query",
+    "a.md#section",
     "/agent-session-attachments/example/doc.md",
     "/a/",
     "docs/./../a.md",
@@ -43,4 +47,10 @@ test("unsafe and ambiguous links stay inert in the editor", () => {
   }
   assert.match(openFileError({ code: "not_permitted", message: "file_outside" }), /작업 공간/);
   assert.match(openFileError({ code: "action_failed", message: "file_missing" }), /찾을 수/);
+});
+
+test("file errors distinguish a busy or disconnected host from an unsupported path", () => {
+  assert.match(openFileError({ code: "rate_limited" }), /요청/);
+  assert.match(openFileError({ code: "timeout" }), /시간/);
+  assert.match(openFileError({ code: "unavailable" }), /연결/);
 });

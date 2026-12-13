@@ -1,3 +1,4 @@
+import { requestSlot } from "./requests";
 import { loadSideFile, type SideFile, type FileSource } from "./side-file";
 import { newId } from "./sync";
 import { base64 } from "./upload";
@@ -26,6 +27,7 @@ export async function writeText(source: WorkspaceSource, revision: string, text:
   const nonce = newId();
   for (let offset = 0; offset <= bytes.length; offset += chunkSize) {
     const chunk = bytes.slice(offset, offset + chunkSize);
+    await requestSlot();
     const response = await orca.plugin.request("grid.saveFile", {
       ...source,
       revision,

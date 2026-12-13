@@ -1,3 +1,4 @@
+import { requestSlot } from "./requests";
 import { newId } from "./sync";
 import { base64 } from "./upload";
 
@@ -43,6 +44,7 @@ function fail(code = "unavailable"): never {
 }
 async function request(input: Request): Promise<Reply> {
   try {
+    await requestSlot();
     const result = await orca.plugin.request("grid.backup", input);
     return result ?? fail();
   } catch (error) {

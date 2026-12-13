@@ -6,6 +6,7 @@ import { createQuestions, questionCss, type QuestionPrompt } from "./questions";
 import { layoutGrid, validSplits } from "./layout";
 import { element as el, markdownCss } from "./markdown";
 import { openFileError } from "./file-links";
+import { readWithRetry, requestSlot, errorCode } from "./requests";
 import { fileMenu, fileMenuCss, loadFilePreference, type FileDestination } from "./file-menu";
 import { previewStyles } from "./attachment-preview";
 import { createFilePane, filePaneCss } from "./file-pane";
@@ -23,6 +24,7 @@ import { registerGridShortcut } from "./grid-shortcut";
 import {
   type Session,
   type QueueView,
+  type ReplyAppend,
   type PromptSuggestion,
   describeError,
   recent,
@@ -520,6 +522,7 @@ class Cell {
   recentButton = button("최근 채팅 열기", "recent");
   cancelDrag: () => void;
   version?: string;
+  liveRevision?: string;
   entries: Entry[] = [];
   scope?: string;
   older?: string;
@@ -578,21 +581,25 @@ class Cell {
     if (!event.isTrusted || this.disposed || this.openingFile || !(event.target instanceof Element))
       return;
     if (event.type === "auxclick" && event.button !== 1) return;
-    const button = event.target.closest<HTMLButtonElement>(
-      "button[data-file-href],button[data-attachment-key]",
-    );
+    const selector = "button[data-file-href],button[data-attachment-key]";
+    const button = event.target.closest<HTMLButtonElement>(selector);
     const { id, scope } = this;
     if (!button || !id || !(this.stream.contains(button) || this.questions.node.contains(button)))
       return;
     event.preventDefault();
     const { fileHref: href, attachmentKey: key, attachmentName: name } = button.dataset;
-    const validTarget = () =>
-      !this.disposed &&
-      this.id === id &&
-      this.scope === scope &&
-      (this.stream.contains(button) || this.questions.node.contains(button));
+    const container = this.stream.contains(button) ? this.stream : this.questions.node;
+    // A streaming update can replace the message DOM while file metadata is in flight.
+    const currentLink = () => {
+      if (this.disposed || this.id !== id || this.scope !== scope) return;
+      if (container.contains(button)) return button;
+      return Array.from(container.querySelectorAll<HTMLButtonElement>(selector)).find(
+        ({ dataset }) =>
+          href ? dataset.fileHref === href : !!key && dataset.attachmentKey === key,
+      );
+    };
     const fail = (error: unknown) => {
-      if (!validTarget()) return;
+      if (!currentLink()) return;
       const message = scope ? openFileError(error) : "로컬 채팅에 연결된 뒤 파일을 열 수 있어요.";
       this.fileNotice = message;
       this.update();
@@ -604,29 +611,30 @@ class Cell {
       }, 5000);
     };
     const request = async (destination: FileDestination | "info") => {
-      if (!scope || !online || this.stale || !validTarget()) throw Error("unavailable");
+      if (!scope || !currentLink()) throw Error("unavailable");
       if (href) return orca.plugin.request("grid.openFile", { id, scope, href, destination });
       if (key && destination !== "editor" && destination !== "browser")
         return orca.plugin.request("grid.attachmentAction", { key, destination });
       throw Error("unavailable");
     };
     const open = async (destination: FileDestination) => {
-      if (this.openingFile || !validTarget()) return;
+      const anchor = currentLink();
+      if (this.openingFile || !anchor) return;
       if (destination === "editor") {
-        if (!validTarget() || !scope || !online || this.stale) return fail(Error("unavailable"));
-        if (key && name) return filesPane.open({ key, name }, button);
-        if (href) return filesPane.open({ id, scope, href }, button);
+        if (!scope) return fail(Error("unavailable"));
+        if (key && name) return filesPane.open({ key, name }, anchor);
+        if (href) return filesPane.open({ id, scope, href }, anchor);
         return;
       }
       this.openingFile = true;
-      button.setAttribute("aria-busy", "true");
+      anchor.setAttribute("aria-busy", "true");
       try {
         await request(destination);
       } catch (error) {
         fail(error);
       } finally {
         this.openingFile = false;
-        button.removeAttribute("aria-busy");
+        anchor.removeAttribute("aria-busy");
       }
     };
     if (this.fileNotice) {
@@ -640,12 +648,13 @@ class Cell {
     }
     fileMenu(event, button, {
       html,
+      currentLink,
       attachment: !!key,
       open,
       fail,
       info: async () => {
-        const result = await request("info");
-        if (!("system" in result) || !validTarget()) throw Error("unavailable");
+        const result = await readWithRetry(() => request("info"));
+        if (!("system" in result) || !currentLink()) throw Error("unavailable");
         return result;
       },
     });
@@ -1211,6 +1220,42 @@ class Cell {
       }
     }
   }
+  appendReply(patch: ReplyAppend) {
+    if (
+      this.disposed ||
+      !this.live ||
+      this.readPending ||
+      this.stale ||
+      this.id !== patch.id ||
+      !this.liveRevision ||
+      this.liveRevision !== patch.from ||
+      !this.scope
+    )
+      return false;
+    const index = this.entries.findIndex((entry) => entry.itemId === patch.itemId);
+    const item = this.entries[index];
+    if (
+      !item ||
+      item.kind !== "message" ||
+      item.role !== patch.role ||
+      item.shortened ||
+      !item.text ||
+      item.text.length !== patch.offset ||
+      typeof patch.text !== "string" ||
+      patch.offset + patch.text.length > 100000
+    )
+      return false;
+    this.liveRevision = patch.to;
+    if (!patch.text) return true;
+    // A normal poll still verifies the complete page, even if an event was lost.
+    this.version = undefined;
+    this.entries[index] = { ...item, text: item.text + patch.text };
+    const scroll = this.stream.scrollTop;
+    this.renderHistory();
+    if (this.following) this.end();
+    else this.stream.scrollTop = scroll;
+    return true;
+  }
   async refresh(force = false) {
     const id = this.id;
     const s = id && lookup.get(id);
@@ -1218,20 +1263,25 @@ class Cell {
     if (!this.changingOption && Date.now() - this.optionsRead > 8000) {
       this.optionsRead = Date.now();
       const generation = ++this.optionRevision;
-      void orca.plugin.request("grid.options", { id, action: "get" }).then(
-        (settings) => {
-          if (!this.disposed && generation === this.optionRevision) {
-            this.settings = settings;
-            this.update();
-          }
-        },
-        () => {
-          if (!this.disposed && generation === this.optionRevision) {
-            this.settings = undefined;
-            this.update();
-          }
-        },
-      );
+      void requestSlot()
+        .then(() => {
+          if (this.disposed || generation !== this.optionRevision) return;
+          return orca.plugin.request("grid.options", { id, action: "get" });
+        })
+        .then(
+          (settings) => {
+            if (!this.disposed && generation === this.optionRevision) {
+              this.settings = settings;
+              this.update();
+            }
+          },
+          () => {
+            if (!this.disposed && generation === this.optionRevision) {
+              this.settings = undefined;
+              this.update();
+            }
+          },
+        );
     }
     if (this.readPending) {
       this.again = this.again || force;
@@ -1263,11 +1313,17 @@ class Cell {
     this.readPending = true;
     const revision = this.queueRevision;
     try {
-      const data = await orca.plugin.request(
-        "grid.read",
-        { id, limit: 100, ...(this.version ? { ifVersion: this.version } : {}) },
-        { timeoutMs: 30000 },
-      );
+      const data = await readWithRetry(async () => {
+        await requestSlot();
+        if (this.disposed || this.id !== id || !lookup.has(id)) throw { code: "cancelled" };
+        // The queued read already covers all stream notifications seen before dispatch.
+        this.again = false;
+        return orca.plugin.request(
+          "grid.read",
+          { id, limit: 100, ...(this.version ? { ifVersion: this.version } : {}) },
+          { timeoutMs: 30000 },
+        );
+      });
       if (this.disposed || data.id !== this.id || !lookup.has(id)) return;
       if (revision !== this.queueRevision) {
         this.again = true;
@@ -1276,7 +1332,10 @@ class Cell {
       this.lastRead = Date.now();
       this.stamp = stamp;
       this.stale = "";
-      if (data.unchanged) return;
+      if (data.unchanged) {
+        this.liveRevision = data.liveRevision;
+        return;
+      }
       if (this.editing && data.scope && this.draft.scope !== data.scope) {
         this.stale = "대화가 바뀌었어요. 입력 조합을 마치면 새 대화를 불러와요.";
         this.version = undefined;
@@ -1349,6 +1408,7 @@ class Cell {
         (data.state ?? s.state) === "working",
       );
       this.version = data.version;
+      this.liveRevision = data.liveRevision;
       this.loaded = true;
       this.renderState = {
         state: data.state ?? s.state,
@@ -1369,6 +1429,8 @@ class Cell {
     } catch (e) {
       if (this.disposed) return;
       this.lastRead = Date.now();
+      if (errorCode(e) === "cancelled" || (errorCode(e) === "rate_limited" && this.loaded)) return;
+      if (errorCode(e) === "conflict" && !this.stale) this.again = true;
       this.stale = describeError(e);
       this.queue.update(
         this.queueView?.cards ?? [],
@@ -1749,14 +1811,28 @@ class Cell {
   }
 }
 
+let visibleKey: string | undefined;
+let visibleAt = 0;
 function reportVisible() {
   const ids =
     muted || document.hidden ? [] : cells.flatMap((c) => (c.id && !c.node.hidden ? [c.id] : []));
-  void orca.plugin.request("grid.visible", { ids }).catch(() => {});
+  // The worker lease lasts 30 s. Renew early and send every visibility change immediately.
+  const key = JSON.stringify(ids);
+  const now = performance.now();
+  if (key === visibleKey && now - visibleAt < 10000) return;
+  visibleKey = key;
+  visibleAt = now;
+  void orca.plugin.request("grid.visible", { ids }).catch(() => {
+    if (visibleKey === key && visibleAt === now) visibleKey = undefined;
+  });
 }
-orca.plugin.on("grid.changed", ({ ids }) => {
+orca.plugin.on("grid.changed", ({ ids, appends }) => {
   if (muted || document.hidden || !Array.isArray(ids)) return;
-  for (const c of cells) if (c.id && ids.includes(c.id) && !c.node.hidden) void c.refresh(true);
+  for (const c of cells) {
+    if (!c.id || !ids.includes(c.id) || c.node.hidden) continue;
+    const patch = appends?.find((item) => item.id === c.id);
+    if (!patch || !c.appendReply(patch)) void c.refresh(true);
+  }
 });
 function position() {
   disposeLayout();
@@ -1907,8 +1983,11 @@ function poll(force = false): Promise<void> {
   reportVisible();
   listFlight = (async () => {
     try {
-      const data = await orca.plugin.request("grid.list", force ? { fresh: true } : {}, {
-        timeoutMs: 16000,
+      const data = await readWithRetry(async () => {
+        await requestSlot();
+        return orca.plugin.request("grid.list", force ? { fresh: true } : {}, {
+          timeoutMs: 16000,
+        });
       });
       partial = !!data.partial;
       sessions = data.sessions;
@@ -1918,6 +1997,7 @@ function poll(force = false): Promise<void> {
       connectionError = "";
     } catch (e) {
       lastList = Date.now();
+      if (online && errorCode(e) === "rate_limited") return;
       online = false;
       connectionError = describeError(e);
     } finally {

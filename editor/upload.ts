@@ -1,3 +1,4 @@
+import { requestSlot } from "./requests";
 import type { Attachment } from "./attachments";
 
 const chunkSize = 36 * 1024;
@@ -41,6 +42,8 @@ export async function withUploads<T>(
       for (let offset = 0; offset < file.size; offset += chunkSize) {
         await check();
         const chunk = await file.slice(offset, offset + chunkSize).arrayBuffer();
+        await requestSlot();
+        await check();
         const reply = await orca.plugin.request("grid.upload", {
           id,
           action: "append",

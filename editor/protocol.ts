@@ -19,6 +19,15 @@ export type Session = {
   state: string;
   updatedAt: number;
 };
+export type ReplyAppend = {
+  id: string;
+  itemId: string;
+  role: "assistant" | "reasoning";
+  from: string;
+  to: string;
+  offset: number;
+  text: string;
+};
 export type History =
   | {
       id: string;
@@ -42,7 +51,7 @@ export type History =
   | { id: string; version: string; unchanged: true };
 declare module "orca" {
   interface PluginPanelEvents {
-    "grid.changed": { ids: string[] };
+    "grid.changed": { ids: string[]; appends?: ReplyAppend[] };
   }
   interface PluginRequests {
     "grid.toggle": { input: Record<string, never>; output: { outcome: string } };
@@ -161,7 +170,10 @@ declare module "orca" {
       };
     };
     "grid.list": { input: { fresh?: boolean }; output: { sessions: Session[]; partial?: boolean } };
-    "grid.read": { input: { id: string; limit: number; ifVersion?: string }; output: History };
+    "grid.read": {
+      input: { id: string; limit: number; ifVersion?: string };
+      output: History & { liveRevision?: string };
+    };
     "grid.queue": {
       input: {
         id: string;
@@ -207,8 +219,16 @@ export function describeError(e: unknown) {
       return "요청이 많아 잠시 후 다시 확인합니다.";
     case "conflict":
       return "세션이 바뀌었어요. 대상을 다시 확인하세요.";
+    case "unavailable":
+      return "Orca에 연결할 수 없어요. 앱이 실행 중인지 확인하세요.";
+    case "capability_denied":
+      return "이 작업에 필요한 플러그인 권한이 없어요.";
+    case "cancelled":
+      return "요청이 취소됐어요.";
+    case "invalid_params":
+      return "요청 내용을 확인하세요.";
     default:
-      return "Orca CLI에 연결하지 못했어요. 원본 앱과 플러그인 권한을 확인하세요.";
+      return "요청을 처리하지 못했어요. 잠시 후 다시 시도하세요.";
   }
 }
 export const statusLabel = (s: string) =>

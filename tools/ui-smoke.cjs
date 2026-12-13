@@ -106,9 +106,23 @@ function mockOrca({ saved, remembered, backups }) {
             };
           case "grid.read":
             test.reads.push(a.id);
+            if (test.readFailure === a.id) throw { code: "conflict" };
+            if (test.liveId === a.id)
+              return {
+                id: a.id,
+                live: true,
+                scope: a.id,
+                version: "snapshot",
+                liveRevision: "base",
+                state: "working",
+                entries: [
+                  { kind: "message", role: "assistant", itemId: "reply", text: test.liveText },
+                ],
+                truncated: false,
+              };
             return {
               id: a.id,
-              version: "1",
+              version: test.update ?? "1",
               state: test.working ? "working" : "done",
               turnKey: test.working ? "mock-turn" : undefined,
               scope: a.id,
@@ -136,13 +150,22 @@ function mockOrca({ saved, remembered, backups }) {
                   kind: "message",
                   role: "assistant",
                   turn: "change",
-                  text: "**[README 초안](file:///project/README.md)** · [한글 경로](./문서%20(예시).md#L3C2)\n\n\x60src/index.ts:5\x60, docs/guide.md. [제외](javascript:bad)\n\n\x60\x60\x60txt\nexample.md\n\x60\x60\x60",
+                  text:
+                    (test.update ?? "") +
+                    "**[README 초안](file:///project/README.md)** · [한글 경로](./문서%20(예시).md#L3C2)\n\n\x60src/index.ts:5\x60, docs/guide.md. [제외](javascript:bad)\n\n\x60\x60\x60txt\nexample.md\n\x60\x60\x60",
                 },
               ],
               truncated: false,
             };
           case "grid.openFile":
           case "grid.attachmentAction":
+            if (a.destination === "info" && test.holdInfo) {
+              test.holdInfo = false;
+              await new Promise((resolve) => {
+                test.resumeInfo = resolve;
+              });
+              throw { code: "rate_limited" };
+            }
             if (a.destination === "info")
               return {
                 path: "/project/" + (a.key ? "sample.txt" : "README.md"),
@@ -546,6 +569,37 @@ async function run() {
     await at(".picker .result").filter({ hasText: "Second" }).click();
     await input.waitFor();
     assert.deepEqual(await opened(), ["example-chat-1"]);
+    await page.evaluate(() => {
+      testGrid.liveId = "example-chat-1";
+      testGrid.liveText = "첫 문장";
+      testGrid.changed({ ids: [testGrid.liveId] });
+    });
+    await page.getByText("첫 문장", { exact: true }).first().waitFor();
+    await page.evaluate(() => {
+      const id = testGrid.liveId;
+      testGrid.before = testGrid.reads.length;
+      testGrid.delta = {
+        id,
+        itemId: "reply",
+        from: "base",
+        to: "next",
+        offset: 4,
+        role: "assistant",
+        text: " 추가",
+      };
+      testGrid.changed({ ids: [id], appends: [testGrid.delta] });
+    });
+    await page.getByText("첫 문장 추가", { exact: true }).first().waitFor();
+    assert.equal(await page.evaluate(() => testGrid.before === testGrid.reads.length), true);
+    await page.evaluate(() => {
+      testGrid.liveText = "누락 복구";
+      testGrid.changed({
+        ids: [testGrid.liveId],
+        appends: [{ ...testGrid.delta, from: "missing", offset: 7 }],
+      });
+    });
+    await page.getByText("누락 복구", { exact: true }).first().waitFor();
+    console.log("PASS direct reply append without reread and recovery on a skipped revision");
     await mount();
     await at(".stream-later").click();
     await at(".recent:visible").first().click();
@@ -570,7 +624,17 @@ async function run() {
     assert.equal(await second.locator(".md-block .md-file").count(), 0);
     await refs.first().evaluate((button) => button.click());
     assert.deepEqual(await page.evaluate(() => [testGrid.files, testGrid.previews]), [[], []]);
+    await page.evaluate(() => {
+      testGrid.holdInfo = true;
+    });
     await refs.first().click();
+    await page.waitForFunction(() => !!testGrid.resumeInfo);
+    await page.evaluate(() => {
+      testGrid.update = "업데이트됨 ";
+      testGrid.changed({ ids: ["example-chat-2"] });
+    });
+    await second.getByText("업데이트됨", { exact: false }).first().waitFor();
+    await page.evaluate(() => testGrid.resumeInfo());
     const pop = at("[data-link-action-popover]");
     await pop.waitFor();
     assert.equal(
@@ -588,8 +652,23 @@ async function run() {
     const stage = at(".stage");
     const originalWidth = (await stage.boundingBox()).width;
     const pane = at(".file-pane");
+    await page.evaluate(() => {
+      testGrid.readFailure = "example-chat-2";
+      testGrid.changed({ ids: ["example-chat-2"] });
+    });
+    const stale = second.locator(".note.error");
+    await stale.waitFor();
     await refs.first().click({ modifiers: ["Meta"] });
     await pane.locator(".side-markdown h1").waitFor();
+    await page.evaluate(() => {
+      testGrid.readFailure = undefined;
+      testGrid.update = undefined;
+      testGrid.changed({ ids: ["example-chat-2"] });
+    });
+    await stale.waitFor({ state: "hidden" });
+    console.log(
+      "PASS file menu after streaming redraw and throttling, open during failed history refresh",
+    );
     assert.equal(await pane.locator("h1").textContent(), "Demo");
     const left = await stage.boundingBox(),
       right = await pane.boundingBox();
