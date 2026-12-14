@@ -1,28 +1,57 @@
 # Orca Workspace Grid
 
-여러 프로젝트의 Orca 채팅을 한 화면에서 최대 6개까지 열고 답할 수 있습니다.
+Keep up to six [Orca](https://orca.dev/) chats side by side across projects and worktrees. You can reply in one pane without losing your draft in another.
 
-![세 프로젝트의 채팅을 나란히 연 화면](docs/grid.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/grid-dark.png">
+  <img src="docs/grid.png" alt="Three chats about search results, duplicate orders, and a quickstart guide. Each has a different draft reply.">
+</picture>
 
-## 설치
+## Install
 
-macOS용 비공식 플러그인입니다. Orca 1.4.305 이상과 Orca CLI가 필요합니다.
+Workspace Grid is a community plugin for macOS. You'll need Orca 1.4.305 or later and the Orca CLI.
 
-[최신 릴리스](https://github.com/DongKey777/orca-workspace-grid/releases/latest)에서 `Workspace-Grid-Plugin-버전.zip`을 내려받아 압축을 푸세요. `orca-plugin.json`이 있는 폴더에서 터미널을 열고 실행하세요.
+Click **Open in Orca** on the [Workspace Grid plugin page](https://orca.dev/plugins/dongkey777/orca-workspace-grid), or run this command in your terminal.
+
+```sh
+orca plugin install dongkey777.workspace-grid --catalog community
+```
+
+Grid's Node.js worker runs with your macOS account's permissions. Review [what Grid can access](SECURITY.md) before approving the installation. If you're installing from the terminal, run the approval command Orca prints.
+
+## Your first grid
+
+Click **⊞ Grid** in the status bar or press <kbd>⌘</kbd> <kbd>⌥</kbd> <kbd>G</kbd>. Press the shortcut again to return to your previous workspace. Grid saves your layout automatically.
+
+You'll start with three empty panes. The controls are currently in Korean.
+
+- Click **+** to choose a chat. The button below the first **+** fills empty panes with recent chats, starting with one per project.
+- Click the layout icon next to **×** to change the number of panes. Drag a divider to resize them.
+- Drag a tab onto another pane to swap chats. Click **×** to close a pane without closing the chat in Orca.
+
+Messages appear as Orca saves them, so you may see a reply in the original chat first. Open that chat to edit the queue, answer questions, or approve tool calls.
+
+<details>
+<summary>If Grid stops responding</summary>
+
+In the Grid tab, click the **Source** button (`<>`), then the pen icon to its left. This reloads the editor without restarting Orca. Leave the contents of `Grid.workspace-grid` unchanged.
+
+</details>
+
+<details>
+<summary>ZIP installs and upgrades</summary>
+
+Download the plugin ZIP from the [latest release](https://github.com/DongKey777/orca-workspace-grid/releases/latest) and unzip it into a new folder. Run these commands in the folder containing `orca-plugin.json`.
 
 ```sh
 orca plugin inspect .
 orca plugin install .
 ```
 
-Grid는 이 Mac의 사용자 계정 권한으로 실행됩니다. [요청 권한](SECURITY.md)을 확인한 뒤 Orca가 안내하는 승인 명령을 실행하세요.
+Save your drafts before switching from a ZIP to the community catalog. Orca treats these as separate installations, so layouts and draft backups won't carry over.
 
-## 사용
+If you used live streaming in v0.18.8 or earlier, updating Grid doesn't revoke the old device's access. Go to **Settings → Remote Orca Servers → This computer → Manage** and revoke access for the device you paired with Grid.
 
-1. 상태바의 **⊞ Grid**를 누르거나 **⌘⌥G**를 누릅니다.
-2. **최근 채팅 열기**를 누르거나 빈 칸에서 **세션 선택**을 누릅니다.
-3. **⌘⌥G**를 다시 누르면 원래 작업으로 돌아갑니다.
+</details>
 
-처음 열 때 **실시간 연결**을 켜면 답변이 작성되는 동안 바로 볼 수 있습니다. **나중에**를 눌러도 바로 채팅할 수 있습니다.
-
-[사용법과 업데이트](docs/guide.md) · [연결 방식](STREAMING.md) · [라이선스](LICENSE)
+[User guide (Korean)](docs/guide.md) · [Development notes (Korean)](docs/development.md) · [MIT license](LICENSE)
