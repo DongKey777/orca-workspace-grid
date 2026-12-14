@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "workspace-grid",
   "name": "Workspace Grid",
-  "version": "0.18.8",
-  "description": "View and reply to up to six Orca chats across projects in one window. Unofficial macOS plugin with optional live streaming.",
+  "version": "0.19.0",
+  "description": "See up to six existing Orca chats across projects, read their progress, and reply side by side. Unofficial macOS plugin.",
   "engines": {
     "orca": ">=1.4.305"
   },
@@ -71,5 +71,17 @@
     }
   ],
   "icon": "grid.png",
-  "license": "MIT"
+  "license": "MIT",
+  "cover": {
+    "path": "docs/grid.png",
+    "alt": "Three project chats with a SQL example, a pending message and a documentation review"
+  },
+  "screenshots": [
+    {
+      "path": "docs/grid-dark.png",
+      "alt": "Workspace Grid in dark mode with three chats and their separate composers",
+      "caption": "Read replies and see what is queued in each project.",
+      "theme": "dark"
+    }
+  ]
 }
