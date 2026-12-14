@@ -74,13 +74,13 @@
   "license": "MIT",
   "cover": {
     "path": "docs/grid.png",
-    "alt": "Three project chats with a SQL example, a pending message and a documentation review"
+    "alt": "Side-by-side chats about search results, duplicate orders, and the quickstart guide"
   },
   "screenshots": [
     {
       "path": "docs/grid-dark.png",
-      "alt": "Workspace Grid in dark mode with three chats and their separate composers",
-      "caption": "Read replies and see what is queued in each project.",
+      "alt": "Three projects in dark mode, each with its own chat and unsent draft",
+      "caption": "Draft a follow-up in each chat without switching projects.",
       "theme": "dark"
     }
   ]
