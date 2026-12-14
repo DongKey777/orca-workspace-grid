@@ -14,7 +14,7 @@ node tools/vendor/monaco.mjs
 
 ## 원본과 비교
 
-[스트리밍 코드 검증](vendor.md)에 사용한 Orca 원본과 의존성이 있으면 같은 경로를 지정하세요.
+[Orca v1.4.308](https://github.com/stablyai/orca/tree/793dd75aa78902f328be633ec0dff17550b74cb3)을 체크아웃하고 저장소의 의존성을 설치한 경로를 지정하세요.
 
 ```sh
 node tools/vendor/monaco.mjs ../orca-1.4.308

@@ -8,7 +8,6 @@ orca plugin types .
 orca plugin validate .
 orca plugin check .
 orca plugin test .
-node tools/vendor/verify.mjs
 node tools/vendor/monaco.mjs
 node tools/vendor/rich.mjs
 node tools/vendor/md-verify.mjs
@@ -16,13 +15,13 @@ python3 -B -m unittest tools.test_release
 python3 -B tools/release.py --check
 ```
 
-[스트리밍 코드](vendor.md), [Monaco](monaco.md), [Markdown 편집기](rich.md) 문서에서 원본 버전과 빌드 방법을 확인할 수 있습니다. `.orca/` 안의 타입 정의는 Orca가 생성하며 저장소에 포함하지 않습니다.
+[Monaco](monaco.md)와 [Markdown 편집기](rich.md) 문서에서 원본 버전과 빌드 방법을 확인할 수 있습니다. `.orca/` 안의 타입 정의는 Orca가 생성하며 저장소에 포함하지 않습니다.
 
 [워커 재빌드](worker.md) 절차에 따라 소스와 실행 파일이 일치하는지 확인하세요.
 
 ## 화면 테스트
 
-`tools/ui-smoke.cjs`는 모의 세션을 사용합니다. 브라우저 네트워크를 차단한 상태에서 연결 건너뛰기, 세션 선택, 파일 열기, 첨부 미리보기, 한글 조합 중 전송 방지와 배치 복원을 확인합니다.
+`tools/ui-smoke.cjs`는 모의 세션을 사용합니다. 브라우저 네트워크를 차단한 상태에서 세션 선택, 파일 미리보기, 사본 저장, 대기열과 질문 표시, 한글 조합 중 전송 방지와 배치 복원을 확인합니다.
 
 ```sh
 npm install --no-save --package-lock=false playwright@1.64.1 esbuild@0.28.2
