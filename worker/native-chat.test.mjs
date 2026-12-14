@@ -13,7 +13,6 @@ function fixture() {
     body: text("원본"),
     state: "waiting",
     position: 0,
-    batchRevision: "batch-1",
   };
   const page = {
     sessionId: "native_chat",
@@ -72,46 +71,12 @@ function fixture() {
       received.push({ method, params });
       if (method === "files.readChatImage" || method === "agentSessionAttachment.read")
         return page.preview;
-      if (method === "agentSession.queuedMessageEditHold")
-        return {
-          status: params.action === "release" ? "released" : "held",
-          remainingMs: 120000,
-          fingerprint: params.expectedBodyFingerprint,
-        };
-      if (method === "agentSession.queuedMessageUpdate") {
-        user.body = text(params.text);
-        return { ok: true, value: { status: "updated", messageId: user.messageId } };
-      }
-      if (method === "agentSession.queuedMessageDelete") {
-        page.queuedMessages = [];
-        return { ok: true, value: { deleted: true, messageId: user.messageId } };
-      }
-      if (method === "agentSession.queuedMessagesSendAll")
-        return { ok: true, value: { clientMessageId: "batched" } };
       throw Error("Unexpected native mutation");
     },
   );
-  async function actions() {
-    const {
-      queue: {
-        cards: [card],
-        key,
-      },
-    } = await grid.read({ id });
-    const request = {
-      id,
-      key,
-      editId: randomUUID(),
-      messageId: card.id,
-      fingerprint: card.fingerprint,
-    };
-    return (action, fields = {}, panel = "editor-1") =>
-      grid.queue({ ...request, action, ...fields }, undefined, panel);
-  }
   return {
     grid,
     agent,
-    actions,
     page,
     user,
     received,
@@ -134,44 +99,32 @@ test("native chat history and queue match the local pane after /clear, without e
   page.queuedMessages = [];
   assert.deepEqual((await grid.read({ id, ifVersion: r.version })).queue.cards, []);
 });
-test("a lease from another editor cannot save and stale text cannot be deleted", async () => {
-  const { grid, actions, received } = fixture();
-  const act = await actions();
-  await assert.rejects(act("update", { text: "without hold" }));
-  await act("acquire");
-  await assert.rejects(act("update", { text: "other" }, "editor-2"));
-  await act("update", { text: "편집" });
-  await act("release");
-  assert.equal((await grid.read({ id })).queue.cards[0].text, "편집");
-  await assert.rejects(act("delete"));
-  await (
-    await actions()
-  )("delete");
-  assert.deepEqual((await grid.read({ id })).queue.cards, []);
-  assert.deepEqual(
-    received.map((r) => r.method),
-    [
-      "agentSession.queuedMessageEditHold",
-      "agentSession.queuedMessageUpdate",
-      "agentSession.queuedMessageEditHold",
-      "agentSession.queuedMessageDelete",
-    ],
-  );
-});
-test("reconnect rejects earlier controls and never retargets a restarted, remote or cleared session", async () => {
-  const { actions, grid, page, agent, received, restart } = fixture();
-  const old = await actions();
-  restart();
-  await assert.rejects(old("delete"));
-  const current = await actions();
+
+test("the queue key tracks the runtime, conversation and fence", async () => {
+  const { grid, page, agent, restart } = fixture();
+  const first = await grid.read({ id });
+  assert.match(first.queue.key, /^[a-f0-9]{64}$/);
+  assert.equal((await grid.read({ id })).queue.key, first.queue.key);
   page.fence++;
-  await assert.rejects(current("delete"));
-  const other = await actions();
+  const second = await grid.read({ id });
+  assert.notEqual(first.queue.key, second.queue.key);
+  page.epoch = "epoch-b";
+  const next = await grid.read({ id });
+  assert.notEqual(second.queue.key, next.queue.key);
+  restart();
+  await grid.list({ fresh: true });
+  const restarted = await grid.read({ id });
+  assert.notEqual(restarted.queue.key, next.queue.key);
+  page.fence = 0;
+  const partial = await grid.read({ id });
+  assert.equal(partial.queue, undefined);
+  assert.equal(partial.entries[0].text, "안녕");
+  page.fence = 2;
   agent.hostId = "other";
-  await assert.rejects(other("delete"));
+  await grid.list({ fresh: true });
   assert.equal((await grid.read({ id })).queue, undefined);
-  assert.equal(received.length, 0);
 });
+
 test("a read outage falls back to CLI and the next native read recovers the queue without replay", async () => {
   const { page, grid, received } = fixture();
   page.offline = true;
@@ -181,24 +134,29 @@ test("a read outage falls back to CLI and the next native read recovers the queu
   const restored = await grid.read({ id, ifVersion: offline.version });
   assert.equal(restored.queue.cards.length, 1);
   assert.equal(received.length, 0);
-  await assert.rejects(callNative("unused", "arbitrary.method", {}), { code: "not_permitted" });
 });
-test("batch sends require an unchanged complete queue, explicit idle state and no pending prompts", async () => {
-  const { page, user, actions, received } = fixture();
-  page.queuedMessages.push({ ...user, messageId: "second", position: 1 });
-  const act = await actions();
-  const send = () => act("sendAll", { batchKey: "batch-1" });
-  await assert.rejects(send());
-  delete page.working;
-  await assert.rejects(send());
+
+test("the local reader rejects arbitrary methods before looking up a runtime", async () => {
+  await assert.rejects(callNative("unused", "arbitrary.method", {}, AbortSignal.abort()), {
+    code: "not_permitted",
+  });
+});
+
+test("a paused queue shows ordered messages without offering queue controls", async () => {
+  const { grid, page, user, received } = fixture();
   page.working = false;
-  page.actionablePromptIds = ["approval"];
-  await assert.rejects(send());
-  page.actionablePromptIds = [];
-  await assert.rejects(act("sendAll", { batchKey: "old" }));
-  await send();
-  assert.equal(received.length, 1);
-  assert.deepEqual(received[0].params.batch.messageIds, ["card_1234", "second"]);
+  page.queuePause = { reason: "stopped" };
+  page.queuedMessages.unshift({ ...user, messageId: "second", position: 1, paused: true });
+  const { key, ...shown } = (await grid.read({ id })).queue;
+  assert.match(key, /^[a-f0-9]{64}$/);
+  assert.deepEqual(shown, {
+    pause: "stopped",
+    cards: [
+      { id: "card_1234", text: "원본" },
+      { id: "second", text: "원본", status: "일시 중지됨" },
+    ],
+  });
+  assert.deepEqual(received, []);
 });
 
 const pixel =
@@ -344,42 +302,62 @@ test("host chooses attachment versus workspace routing and large images travel i
   });
 });
 
-test("stopping the mock agent refreshes the queue fence without losing unsaved stream text", async () => {
-  const { liveContext } = await import("./native-chat.mjs");
-  const check = liveContext(async () => ({
-    ok: true,
-    page: { sessionId: id, epoch: "a", items: [], fence: 9 },
-  }));
-  const live = {
-    sessionId: id,
-    epoch: "a",
-    fence: 8,
-    items: [{ itemId: "current", text: "newest text" }],
-  };
-  const target = { sessionId: id, runtimeId: "fixture" };
-  const page = await check(target, live);
-  assert.equal(page.fence, 9);
-  assert.equal(page.items[0].text, "newest text");
-  assert.equal(await check(target, { ...live, epoch: "b" }), null);
+test("queued images use opaque references bound to the editor displaying the card", async () => {
+  const { grid, user, page } = fixture();
+  user.body.blocks.push(inline);
+  const { queue } = await grid.read({ id }, undefined, "panel");
+  const [card] = queue.cards;
+  assert.equal(card.images, 1);
+  assert.ok(!JSON.stringify(queue).includes(pixel));
+  const request = { key: card.imageRefs[0].key, offset: 0 };
+  assert.equal((await grid.image(request, undefined, "panel")).content, pixel);
+  await assert.rejects(grid.image(request, undefined, "other"), { code: "not_permitted" });
+  page.queuedMessages = [];
+  await grid.read({ id }, undefined, "panel");
+  await assert.rejects(grid.image(request, undefined, "panel"), { code: "not_permitted" });
 });
 
-test("moving a queue entry rechecks both bodies and resuming requires the unchanged paused list", async () => {
-  const { grid, page, actions, received, user } = fixture();
+test("history keeps assistant prose, pending questions and completed answers", async () => {
+  const { grid, page, received } = fixture();
+  page.items = [
+    {
+      itemId: "asked",
+      revision: 1,
+      ...message("assistant", words("먼저 확인할게요."), {
+        type: "tool-call",
+        name: "request_user_input_async",
+        input: { questions: [{ title: "언제 시작할까요?" }] },
+      }),
+    },
+  ];
+  const first = await grid.read({ id });
+  assert.equal(first.entries[0].text, "먼저 확인할게요.");
+  assert.equal(first.question.questions[0].title, "언제 시작할까요?");
+  assert.equal(first.state, "working");
+  const body = {
+    kind: "question",
+    question: "진행할까요?",
+    options: [{ id: "yes", label: "진행" }],
+    resolution: { state: "pending" },
+  };
+  page.items = [{ itemId: "ask", revision: 1, body }];
+  page.actionablePromptIds = ["ask"];
+  const pending = await grid.read({ id });
+  assert.equal(pending.state, "waiting");
+  assert.equal(pending.question.kind, "blocking");
+  assert.equal(pending.entries[0].pending, true);
+  body.resolution = { state: "resolved", answers: [{ questionId: "q1", optionIds: ["yes"] }] };
+  page.actionablePromptIds = [];
   page.working = false;
-  page.queuePause = { reason: "stopped" };
-  const later = { ...user, messageId: "other_id", position: 1 };
-  page.queuedMessages.push(later);
-  const act = await actions();
-  const [first, second] = (await grid.read({ id })).queue.cards;
-  assert.ok(first.pauseKey);
-  const move = { anchorId: second.id, anchorFingerprint: second.fingerprint, direction: "after" };
-  later.body = { ...later.body, blocks: [{ type: "text", text: "Changed" }] };
-  await assert.rejects(act("move", { move }), { code: "conflict" });
-  await assert.rejects(act("resume", { batchKey: first.pauseKey }), { code: "conflict" });
+  const done = await grid.read({ id });
+  assert.equal(done.state, "done");
+  assert.equal(done.question, undefined);
+  assert.equal(done.entries[0].receipt, "진행");
+  assert.equal(done.entries[0].pending, false);
   assert.deepEqual(received, []);
 });
 
-test("display turns use the journal owner across pages and remain separate from cancellation keys", async () => {
+test("display turns use the journal owner and omit cancellation keys", async () => {
   const { grid, page } = fixture();
   const turnItemId = "journal-owner";
   page.latestTurn = {
@@ -394,7 +372,7 @@ test("display turns use the journal owner across pages and remain separate from 
   assert.equal(working.entries[0].turn, null);
   assert.match(working.activeTurn, /^[a-f0-9]{64}$/);
   assert.equal(working.activeTurn, working.entries[1].turn);
-  assert.notEqual(working.turnKey, working.activeTurn);
+  assert.equal(working.turnKey, undefined);
   assert.doesNotMatch(JSON.stringify(working), /journal-owner|real-turn/);
   page.latestTurn.turn.state = "completed";
   page.working = false;

@@ -10,13 +10,11 @@ async function run() {
   const bundle = await build({
     stdin: {
       contents: `
-        import {createAttachments} from "./attachments";
-        import {visualEdge} from "./composer-input";
-        const input=document.querySelector("textarea");
-        const wrap=input.parentElement;
-        const control=createAttachments(input,wrap,()=>{});
-        wrap.append(control.node,control.button);
-        window.fixture={control,input,visualEdge};
+        import { protectPaste, textWarning, visualEdge } from "./composer-input";
+        const input = document.querySelector("textarea");
+        const notices = [];
+        protectPaste(input, input.parentElement, (message) => notices.push(message));
+        window.fixture = { input, notices, textWarning, visualEdge };
         input.focus();
       `,
       resolveDir: join(__dirname, "../editor"),
@@ -72,83 +70,57 @@ async function run() {
     }
     console.log("PASS history recall at visual edges, soft wraps and selections");
 
-    const state = () =>
-      page.evaluate(async () => {
-        const { input, control } = window.fixture;
-        const items = await Promise.all(
-          control.items().map(async (item) => ({
-            pasted: item.pastedText === true,
-            text: await item.file.text(),
-            name: item.file.name,
-          })),
-        );
-        return {
-          text: input.value,
-          items,
-          warning: control.node.querySelector(".attachment-warning").textContent,
-        };
-      });
-    await page.evaluate(() => {
-      const { input, control } = window.fixture;
-      input.value = "기존 초안";
-      input.setSelectionRange(1, 3);
-      control.reset([{ kind: "new", file: new File(["abc"], "a.txt") }]);
-    });
+    const input = page.locator("textarea");
+    const warning = () => page.evaluate(() => fixture.textWarning(fixture.input.value));
+    async function transfer(type, text, file = false) {
+      const result = await input.evaluate(
+        (node, { type, text, file }) => {
+          const data = new DataTransfer();
+          if (text) data.setData("text/plain", text);
+          if (file)
+            data.items.add(new File(["local contents"], "local.txt", { type: "text/plain" }));
+          const options = { bubbles: true, cancelable: true };
+          const event =
+            type === "paste"
+              ? new ClipboardEvent(type, { ...options, clipboardData: data })
+              : new DragEvent(type, { ...options, dataTransfer: data });
+          fixture.notices.length = 0;
+          return { prevented: !node.dispatchEvent(event), notice: fixture.notices.at(-1) };
+        },
+        { type, text, file },
+      );
+      assert.ok(result.prevented, type);
+      return result.notice;
+    }
     const long = "가".repeat(39999) + "끝";
-    await page.keyboard.insertText(long);
-    let result = await state();
-    assert.equal(result.text, "기존 초안");
-    assert.equal(result.items.length, 2);
-    assert.equal(result.items[0].text, "abc");
-    assert.equal(result.items[1].pasted, true);
-    assert.equal(result.items[1].text, long);
-    assert.equal(result.warning, "");
+    for (const type of ["insert", "paste", "drop"]) {
+      await input.fill("기존 초안");
+      await input.evaluate((node) => node.setSelectionRange(1, 3));
+      if (type === "insert") await page.keyboard.insertText(long);
+      else await transfer(type, long);
+      assert.equal(await input.inputValue(), "기존 " + long + "초안", type);
+      assert.match(await warning(), /16,000/);
+    }
+    console.log("PASS long insertion, paste and drop keep the complete text and selected draft");
 
-    await page.evaluate(() => {
-      const { input } = window.fixture;
-      const data = new DataTransfer();
-      data.setData("text/plain", "ab한".repeat(6000));
-      input.dispatchEvent(
-        new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }),
-      );
-      input.dispatchEvent(
-        new DragEvent("drop", { dataTransfer: data, bubbles: true, cancelable: true }),
-      );
-    });
-    result = await state();
-    assert.equal(result.text, "기존 초안");
-    assert.equal(result.items.length, 4);
-    assert.equal(new Set(result.items.map((i) => i.name)).size, 4);
-    assert.equal(result.items[2].text, "ab한".repeat(6000));
-    assert.equal(result.items[3].text, "ab한".repeat(6000));
-    console.log(
-      "PASS 40,000-character insertion, paste and drop preserve all text, files and draft",
-    );
+    await input.fill("보존할 초안");
+    for (const type of ["paste", "drop"]) {
+      assert.match(await transfer(type, "", true), /원본 Orca/);
+      assert.equal(await input.inputValue(), "보존할 초안");
+    }
+    await input.evaluate((node) => node.setSelectionRange(0, 3));
+    assert.match(await transfer("paste", "붙여넣은", true), /텍스트만/);
+    assert.equal(await input.inputValue(), "붙여넣은 초안");
+    console.log("PASS file transfers preserve the draft and mixed paste inserts only plain text");
 
-    await page.evaluate(() => {
-      const { input, control } = window.fixture;
-      control.setDisabled(true);
-      input.value = "first";
-      input.setSelectionRange(0, 5);
-    });
-    await page.keyboard.insertText(long);
-    result = await state();
-    assert.equal(result.text, "first" + long);
-    assert.equal(result.items.length, 4);
-    assert.match(result.warning, /16,000/);
-    await page.evaluate(() => {
-      const { input, control } = window.fixture;
-      input.value = "";
-      control.setDisabled(false);
-      control.reset([]);
-    });
+    await input.fill("");
     await page.keyboard.insertText("A".repeat(16000));
+    assert.equal(await warning(), "");
     await page.keyboard.insertText("B");
-    result = await state();
-    assert.equal(result.text, "A".repeat(16000) + "B");
-    assert.match(result.warning, /16,000/);
+    assert.equal(await input.inputValue(), "A".repeat(16000) + "B");
+    assert.match(await warning(), /16,000/);
     await page.keyboard.press("Backspace");
-    assert.equal((await state()).warning, "");
+    assert.equal(await warning(), "");
     const allowed = await page.evaluate(() => {
       const { input } = window.fixture;
       return input.dispatchEvent(
@@ -162,9 +134,8 @@ async function run() {
       );
     });
     assert.ok(allowed);
-    assert.equal((await state()).items.length, 0);
     assert.deepEqual(errors, []);
-    console.log("PASS disabled attachment fallback, overflow warning and IME ownership");
+    console.log("PASS text limit, overflow recovery and IME ownership");
   } finally {
     await browser.close();
   }

@@ -55,10 +55,6 @@ async function fixture(run, mode = "git") {
     const result = { opened: true, worktree: worktreeId, browserPageId: "page-a" };
     const native = async (owner, method, args) => {
       assert.equal(owner, "runtime");
-      if (method === "files.writeIfUnchanged") {
-        calls.push(["write", args]);
-        return result.write(args);
-      }
       assert.equal(method, "agentSession.history");
       assert.equal(args.sessionId, sessionId);
       return { ok: true, page };
@@ -79,7 +75,6 @@ async function fixture(run, mode = "git") {
         return { agents, runtimeId: "runtime" };
       },
       native,
-      undefined,
       cli,
     );
     const { scope } = await grid.read({ id });
@@ -488,118 +483,39 @@ test("side preview rejects stale sessions, unsupported inputs and directories be
     await assert.rejects(action("side", "missing.txt"), /file_missing/);
   }));
 
-function editFixture(run, mode) {
-  return fixture(async ({ root, grid, scope, calls, page, result, agents }) => {
-    const href = "a%20b.md#L2";
+test("workspace text includes a normalized recovery hash and opens the original through the CLI", () =>
+  fixture(async ({ root, grid, scope, calls }) => {
     const path = join(root, "a b.md");
-    const read = (url = href, panel = "panel-one") =>
-      grid.openFile({ id, scope, href: url, destination: "side" }, undefined, panel);
-    const chunk = (revision, text, options = {}, panel = "panel-one", signal) => {
-      const bytes = Buffer.from(text);
-      return grid.saveFile(
-        {
-          id,
-          scope,
-          href,
-          revision,
-          nonce: randomUUID(),
-          offset: 0,
-          size: bytes.length,
-          content: bytes.toString("base64"),
-          ...options,
-        },
-        signal,
-        panel,
-      );
-    };
-    result.write = async ({ content }) => {
-      await writeFile(path, content);
-      return { ok: true };
-    };
-    const writes = () => calls.filter(([name]) => name === "write").map(([, args]) => args);
-    await run({ read, chunk, path, root, writes, page, result, agents });
-  }, mode);
-}
-
-test("edits use Orca's disk precondition, preserve BOM and CRLF and refresh the exact revision", () =>
-  editFixture(async ({ path, read, chunk, writes }) => {
-    await writeFile(path, "\uFEFF# 제목\r\n\r\n📝\r\n");
-    const first = await read();
-    assert.equal(first.text, "# 제목\r\n\r\n📝\r\n");
-    assert.match(first.revision, /^[a-f0-9]{64}$/);
-    assert.equal(first.contentHash, createHash("sha256").update("# 제목\n\n📝\n").digest("hex"));
-    assert.equal(first.disk, undefined);
-    const saved = await chunk(first.revision, "새\n내용\n");
-    assert.equal(saved.received, Buffer.byteLength("새\n내용\n"));
-    assert.notEqual(saved.revision, first.revision);
-    assert.equal(saved.revision, (await read()).revision);
-    assert.equal(saved.contentHash, createHash("sha256").update("새\n내용\n").digest("hex"));
-    assert.deepEqual(writes(), [
-      {
-        worktree: "identity:wt2:local:checkout",
-        relativePath: "a b.md",
-        content: "\uFEFF새\r\n내용\r\n",
-        expectedExecutionHostId: "local",
-        diskPrecondition: { expectedSignature: "9830e39f-9363ec49-d", requireLosslessUtf8: true },
-      },
-    ]);
-    await assert.rejects(chunk(first.revision, "stale"), { code: "conflict" });
-    const cleared = await chunk(saved.revision, "");
-    assert.equal(cleared.received, 0);
-    assert.equal(writes()[1].diskPrecondition.expectedSignature, "11ba6f99-d78b0f57-8");
-    assert.equal(await readFile(path, "utf8"), "\uFEFF");
-    assert.equal((await read()).text, "");
-  }));
-
-test("chunks are panel-bound, ordered and decoded once across UTF-8 boundaries", () =>
-  editFixture(async ({ read, chunk, writes, path }) => {
-    const { revision } = await read();
-    const bytes = Buffer.from("a".repeat(36 * 1024 - 1) + "한글");
-    const first = bytes.subarray(0, 36 * 1024),
-      last = bytes.subarray(first.length);
-    const key = { nonce: randomUUID(), size: bytes.length };
-    const end = { ...key, offset: first.length };
-    assert.deepEqual(await chunk(revision, first, key), { received: first.length });
-    await assert.rejects(chunk(revision, last, end, "panel-two"), { code: "conflict" });
-    await assert.rejects(chunk(revision, last, { ...end, offset: 2 }), { code: "conflict" });
-    await assert.rejects(chunk(revision, last, { ...end, href: "other.md" }), { code: "conflict" });
-    await assert.rejects(chunk(revision, first, key), { code: "conflict" });
-    assert.equal(writes().length, 0);
-    const final = await chunk(revision, last, end);
-    assert.equal(final.received, bytes.length);
-    assert.equal(writes()[0].worktree, "id:folder:group-folder");
-    assert.deepEqual(await readFile(path), bytes);
-    await assert.rejects(chunk(revision, last, end), { code: "conflict" });
-    assert.equal(writes().length, 1);
-  }, "folder"));
-
-test("text revisions never authorize another URL, pane, session epoch or replacement inode", () =>
-  editFixture(async ({ read, chunk, writes, path, page, agents }) => {
-    const { revision } = await read();
-    assert.notEqual((await read("a%20b.md")).revision, revision);
-    await assert.rejects(chunk(revision, "new", {}, "panel-two"), { code: "conflict" });
-    await assert.rejects(chunk(revision, "new", { href: "a%20b.md" }), { code: "conflict" });
-    await assert.rejects(chunk(revision, "new", { href: "../outside.md" }), {
-      code: "not_permitted",
+    const original = "\uFEFF# 제목\r\n\r\n📝\r\n";
+    await writeFile(path, original);
+    const source = { id, scope, href: "a%20b.md#L2" };
+    const open = (destination) => grid.openFile({ ...source, destination }, undefined, "panel");
+    assert.deepEqual(await open("side"), {
+      kind: "text",
+      relative: "a b.md",
+      path,
+      line: 2,
+      text: "# 제목\r\n\r\n📝\r\n",
+      contentHash: createHash("sha256").update("# 제목\n\n📝\n").digest("hex"),
     });
-    page.epoch = "new";
-    await assert.rejects(chunk(revision, "new"), { code: "conflict" });
-    page.epoch = "a";
-    agents[0].hostId = "ssh:example";
-    await assert.rejects(chunk(revision, "new"), { code: "not_permitted" });
-    agents[0].hostId = "local";
-    await writeFile(path, "changed");
-    await assert.rejects(chunk(revision, "new"), { code: "conflict" });
-    await unlink(path);
-    await assert.rejects(chunk(revision, "new"), { code: "conflict" });
-    await writeFile(path, "sample");
-    await assert.rejects(chunk(revision, "new"), { code: "conflict" });
-    assert.equal(writes().length, 0);
+    assert.deepEqual(await open("editor"), { opened: true });
+    assert.deepEqual(calls.at(-1), [
+      "file",
+      "open",
+      "--worktree",
+      "identity:wt2:local:checkout",
+      "--path=a b.md",
+      "--focus",
+      "--line",
+      "2",
+    ]);
+    assert.equal(await readFile(path, "utf8"), original);
   }));
 
-test("mixed line endings, private files, symlinks and read-only files receive no edit grant", () =>
-  editFixture(async ({ read, chunk, writes, path, root }) => {
-    const { revision } = await read();
+test("mixed line endings, private paths, links and read-only files stay preview-only", () =>
+  fixture(async ({ grid, scope, root }) => {
+    const read = (href) =>
+      grid.openFile({ id, scope, href, destination: "side" }, undefined, "panel");
     for (const [name, data] of [
       [".env", "private"],
       ["one.md", "a\rb"],
@@ -608,66 +524,13 @@ test("mixed line endings, private files, symlinks and read-only files receive no
       ["readonly.txt", "x"],
     ]) {
       await writeFile(join(root, name), data, { mode: name === "readonly.txt" ? 0o400 : 0o600 });
-      assert.equal((await read(name)).revision, undefined);
-      await assert.rejects(chunk(revision, "new", { href: name }), { code: "not_permitted" });
+      assert.equal((await read(name)).contentHash, undefined);
     }
+    const path = join(root, "a b.md");
     await symlink(path, join(root, "alias.md"));
-    assert.equal((await read("alias.md")).revision, undefined);
-    await assert.rejects(chunk(revision, "new", { href: "alias.md" }), { code: "not_permitted" });
+    assert.equal((await read("alias.md")).contentHash, undefined);
     await link(path, join(root, "hard.md"));
-    await assert.rejects(chunk(revision, "new"), { code: "not_permitted" });
-    assert.equal(writes().length, 0);
-  }));
-
-test("malformed or cancelled saves and invalid UTF-8 cannot truncate original text", () =>
-  editFixture(async ({ read, chunk, writes, path }) => {
-    const { revision } = await read();
-    for (const extra of [
-      { content: "?" },
-      { content: "" },
-      { size: 1 },
-      { revision: undefined },
-      { href: 42 },
-      { nonce: "abc" },
-      { worktree: "active" },
-    ])
-      await assert.rejects(chunk(revision, "new", extra), { code: "invalid_params" });
-    await assert.rejects(chunk(revision, "new", { size: 512 * 1024 + 1 }), { code: "too_large" });
-    await assert.rejects(chunk(revision, "a".repeat(36 * 1024 + 1)), { code: "invalid_params" });
-    await assert.rejects(chunk(revision, Buffer.from([255])), { code: "invalid_params" });
-    await assert.rejects(chunk(revision, "\0"), { code: "not_permitted" });
-    await assert.rejects(chunk(revision, "\ufeffnew"), { code: "invalid_params" });
-    await assert.rejects(chunk(revision, "new\r\n"), { code: "invalid_params" });
-    await assert.rejects(chunk(revision, "new", {}, undefined, AbortSignal.abort()), {
-      code: "cancelled",
-    });
-    assert.equal(writes().length, 0);
-    assert.equal(await readFile(path, "utf8"), "sample");
-  }));
-
-test("concurrent save and host disk conflict never fall back to an unconditional write", () =>
-  editFixture(async ({ read, chunk, writes, path, result }) => {
-    const { revision } = await read();
-    let release, entered;
-    const started = new Promise((resolve) => {
-      entered = resolve;
-    });
-    result.write = () =>
-      new Promise((resolve) => {
-        release = resolve;
-        entered();
-      });
-    const first = chunk(revision, "A");
-    await started;
-    await assert.rejects(chunk(revision, "B"), { code: "conflict" });
-    release({ ok: false, diskConflict: "changed" });
-    await assert.rejects(first, { code: "conflict" });
-    result.write = async () => ({ ok: false });
-    await assert.rejects(chunk(revision, "C"), { code: "action_failed" });
-    result.write = async () => ({ ok: true });
-    await assert.rejects(chunk(revision, "D"), { code: "conflict" });
-    assert.equal(writes().length, 3);
-    assert.equal(await readFile(path, "utf8"), "sample");
+    assert.equal((await read("hard.md")).reason, "private");
   }));
 
 function localGit(root, ...args) {
@@ -811,17 +674,11 @@ function outsideChange(run) {
     };
     const markdown = change(doc);
     change(html);
-    const writes = [],
-      opens = [];
+    const opens = [];
     const native = async (_, method, args) => {
       if (method === "agentSession.history") return { ok: true, page };
-      if (method === "agentSession.item") return { item: records.get(args.itemId) };
-      assert.equal(method, "files.writeIfUnchanged");
-      assert.equal(args.worktree, "id:" + owner.id);
-      assert.equal(args.relativePath, "설계 사례.md");
-      writes.push(args);
-      await writeFile(doc, args.content);
-      return { ok: true };
+      assert.equal(method, "agentSession.item");
+      return { item: records.get(args.itemId) };
     };
     const cli = async (args) => {
       if (args[0] === "worktree") {
@@ -837,7 +694,6 @@ function outsideChange(run) {
     const grid = createGrid(
       async () => ({ runtimeId: "runtime", agents }),
       native,
-      undefined,
       cli,
       async () => "folder:grid",
     );
@@ -850,24 +706,6 @@ function outsideChange(run) {
         undefined,
         caller,
       );
-    const save = (revision, caller = panel) => {
-      const bytes = Buffer.from("새 내용");
-      return grid.saveFile(
-        {
-          id,
-          scope,
-          href: doc,
-          fromChange: true,
-          revision,
-          nonce: randomUUID(),
-          offset: 0,
-          size: bytes.length,
-          content: bytes.toString("base64"),
-        },
-        undefined,
-        caller,
-      );
-    };
     await run({
       env,
       root,
@@ -877,9 +715,7 @@ function outsideChange(run) {
       markdown,
       owner,
       open,
-      save,
       opens,
-      writes,
       page,
       change,
       read,
@@ -887,11 +723,11 @@ function outsideChange(run) {
   });
 }
 
-test("a confirmed edit chooses the closest local workspace, preserves the Grid and saves there", () =>
-  outsideChange(async ({ doc, html, open, save, owner, opens, writes, page, read }) => {
+test("a confirmed change opens the original in the closest local workspace and preserves the Grid", () =>
+  outsideChange(async ({ doc, html, open, owner, opens, page, read }) => {
     const data = await open(doc);
     assert.equal(data.text, "원본");
-    assert.ok(data.revision);
+    assert.equal(data.contentHash, createHash("sha256").update("원본").digest("hex"));
     assert.equal(data.relative, "설계 사례.md");
     assert.equal((await open(doc, "info")).path, doc);
     await open(html, "browser");
@@ -908,11 +744,9 @@ test("a confirmed edit chooses the closest local workspace, preserves the Grid a
     assert.equal(opens[1][3], "id:" + owner.id);
     page.items = [];
     await read();
-    await assert.rejects(save(data.revision, "unrelated"), /file_outside/);
-    await save(data.revision);
-    assert.equal(await readFile(doc, "utf8"), "새 내용");
-    await assert.rejects(save(data.revision), /conflict/);
-    assert.equal(writes.length, 1);
+    await assert.rejects(open(doc, "editor", {}, "unrelated"), /file_outside/);
+    assert.equal((await open(doc)).text, "원본");
+    assert.equal(await readFile(doc, "utf8"), "원본");
   }));
 
 test("an external path requires this panel's native diff, the correct epoch and a direct click", () =>

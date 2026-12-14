@@ -19,6 +19,7 @@ function installedCli(home) {
 }
 
 function cliError(error, code) {
+  if (error?.code === "ABORT_ERR") return "cancelled";
   if (error?.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") return "too_large";
   if (error?.killed || code === "runtime_timeout") return "timeout";
   if (["runtime_unavailable", "agent_unavailable", "incompatible_runtime"].includes(code))
@@ -38,8 +39,8 @@ function cliError(error, code) {
 
 // Do not forward routing overrides, credentials or the editor's PATH. Both read and
 // send must reach the same profile as the worker, never a machine-wide fallback.
-export function runCLI(args) {
-  return runLocalOrca(["agent", ...args]);
+export function runCLI(args, signal) {
+  return runLocalOrca(["agent", ...args], signal);
 }
 
 export function runLocalOrca(args, signal) {

@@ -1,6 +1,5 @@
 import { element as el } from "./markdown";
 import { button, icon } from "./view";
-import { connectionDialog } from "./connection";
 import { readSnapshot, snapshot, type Board } from "./sync";
 import { updateTypography } from "./file-editor";
 
@@ -211,18 +210,11 @@ export function openLayout(anchor: HTMLButtonElement, options: MenuOptions) {
     if (all.some((p) => p.name === name)) return issue("이미 사용 중인 이름이에요.");
     void store([...all, { name, layout: snapshot(options.board), active: options.active }]);
   };
-  const connection = button("실시간 응답 연결", "menu-action stream-connection");
-  connection.prepend(icon("sync"));
-  connection.onclick = () => {
-    close();
-    connectionDialog();
-  };
   pop.append(
     el("div", "section-title", "분할"),
     list,
     fill,
     reset,
-    connection,
     text,
     el("div", "section-title", "저장한 배치"),
     presets,

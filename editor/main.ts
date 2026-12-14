@@ -1,8 +1,7 @@
 import { createWorkerDock, workerDockCss, refreshWorkerClocks } from "./worker-dock";
-import { createSlash, slashCss } from "./slash";
 import { createFind, findCss } from "./find";
 import { restoreChat, backUpChat, flushChat } from "./chat-recovery";
-import { visualEdge, recallItems, TEXT_LIMIT } from "./composer-input";
+import { visualEdge, recallItems, protectPaste, textWarning } from "./composer-input";
 import { createQuestions, questionCss, type QuestionPrompt } from "./questions";
 import { layoutGrid, validSplits } from "./layout";
 import { element as el, markdownCss } from "./markdown";
@@ -14,20 +13,12 @@ import { createFilePane, filePaneCss } from "./file-pane";
 import { renderTranscript, refreshElapsed, type Entry } from "./transcript";
 import { imagesCss, setImageLoader } from "./images";
 import { loadChatImage } from "./image-loader";
-import { createQueue, queueCss, type QueueCard, type QueueAction, type QueueMove } from "./queue";
-import { createAttachments, attachmentsCss, type Attachment } from "./attachments";
-import { withUploads } from "./upload";
-import { connectionCss, connectionDialog } from "./connection";
-import { offerStreamWelcome } from "./welcome";
-import { createOptions, optionsCss, type SessionOptions } from "./options";
-import { suggestionField, suggestionCss } from "./suggestion";
+import { createQueue, queueCss } from "./queue";
 import { registerGridShortcut } from "./grid-shortcut";
 import {
   type Session,
   type QueueView,
   type OlderPage,
-  type ReplyAppend,
-  type PromptSuggestion,
   describeError,
   recent,
   statusLabel,
@@ -50,7 +41,7 @@ import { createRail, railCss } from "./rail";
 import { appearance, openLayout, menuCss } from "./menu";
 import { neighbor, dragTitle, firstNew } from "./interaction";
 import { createReply, replyCss } from "./reply";
-import { createDraftStore, hasDraft, sendRoute, type Draft } from "./drafts";
+import { createDraftStore, hasDraft, canSendDraft, type Draft } from "./drafts";
 
 setImageLoader(loadChatImage);
 style(
@@ -60,18 +51,13 @@ style(
     queueCss +
     workerDockCss +
     questionCss +
-    slashCss +
     findCss +
     markdownCss +
     imagesCss +
     fileMenuCss +
     filePaneCss +
     previewStyles +
-    attachmentsCss +
-    connectionCss +
-    replyCss +
-    suggestionCss +
-    optionsCss,
+    replyCss,
 );
 void appearance();
 void loadFilePreference();
@@ -96,20 +82,7 @@ const rail = createRail(
     select(active, s);
   },
   closeRail,
-  async (id) => {
-    const cell = cells[active];
-    for (const ms of [0, 240, 620, 1000]) {
-      if (ms) await new Promise((r) => setTimeout(r, ms));
-      await poll(true);
-      if (!id || cell !== cells[active] || !writeable()) return;
-      const session = lookup.get(id);
-      if (session) {
-        if (compact.matches) showRail(false);
-        select(active, session);
-        return;
-      }
-    }
-  },
+  () => poll(true),
 );
 rail.node.id = "grid-sessions";
 rail.node.hidden = true;
@@ -151,8 +124,7 @@ let zoomed = false;
 let wantFocus: Cell | undefined;
 let menuClose: (() => void) | undefined;
 const focusKey = () => storageKey + ".focus";
-const menuOpen = () =>
-  !!document.querySelector(".layout-menu,.picker,.session-options,.file-menu,dialog[open]");
+const menuOpen = () => !!document.querySelector(".layout-menu,.picker,.file-menu,dialog[open]");
 function filesPaneFocused() {
   return !!document.activeElement?.closest(".file-pane");
 }
@@ -333,12 +305,6 @@ function setSlots(slots: Slot[], index: number, splits = board.splits) {
     position();
     return;
   }
-  if (cells.some((c) => c.queue.editing() && !slots.includes(c.id))) {
-    operationError = "편집 중인 대기 메시지를 저장하거나 취소한 뒤 칸을 바꾸세요.";
-    announce();
-    position();
-    return;
-  }
   board.splits = splits;
   board.slots = slots;
   active = Math.max(0, Math.min(index, slots.length - 1));
@@ -351,7 +317,7 @@ function close(index: number) {
   if (!writeable()) return;
   const id = board.slots[index];
   if (id && sending.has(id)) return;
-  if (id && !cells[index].queue.editing()) rail.remember(id);
+  if (id) rail.remember(id);
   zoomed = false;
   const slots = board.slots.slice();
   slots.splice(index, 1);
@@ -467,57 +433,11 @@ document.addEventListener(
 
 class Cell {
   node = el("section", "pane");
-  draft: Draft = { text: "", files: [] };
+  draft: Draft = { text: "" };
   input = el("textarea");
-  suggestion = suggestionField(this.input);
-  promptSuggestion?: PromptSuggestion;
   question?: QuestionPrompt;
   compose = el("div", "compose");
-  questions = createQuestions(
-    () => !this.disposed && active === this.index && !this.node.hidden && !menuOpen(),
-    async (answer) => {
-      const id = this.id;
-      if (
-        !id ||
-        !valid ||
-        !online ||
-        doc.readOnly ||
-        this.stale ||
-        this.disposed ||
-        this.question?.key !== answer.key ||
-        sending.has(id)
-      )
-        throw { code: "conflict" };
-      sending.add(id);
-      this.update();
-      try {
-        const result = await orca.plugin.request("grid.answer", { id, ...answer });
-        if (result.accepted !== true) throw Error("unconfirmed");
-      } finally {
-        sending.delete(id);
-        if (!this.disposed) this.update();
-      }
-    },
-    () => {
-      if (!this.disposed) {
-        this.version = undefined;
-        this.update();
-        void this.refresh(true);
-      }
-    },
-    () => this.id,
-  );
-  slash = createSlash(
-    this.input,
-    () => this.openOriginal(),
-    () => this.options.openModel(),
-    () => {
-      this.optionsRead = 0;
-      void this.refresh(true);
-    },
-    () => this.settings,
-  );
-  submittedSuggestion?: string;
+  questions = createQuestions(() => this.openOriginal());
   head = el("div", "pane-head");
   change = button("세션 변경", "choose");
   zoom = button("확대", "icon maximize", "zoom");
@@ -525,7 +445,6 @@ class Cell {
   recentButton = button("최근 채팅 열기", "recent");
   cancelDrag: () => void;
   version?: string;
-  liveRevision?: string;
   entries: Entry[] = [];
   scope?: string;
   older?: string;
@@ -533,50 +452,26 @@ class Cell {
   private historyStatus = el("div", "history-status");
   expandedHistory = false;
   renderState: Parameters<typeof renderTranscript>[2] = { state: "", truncated: false };
-  settings?: SessionOptions;
-  optionsRead = 0;
-  context = el("div", "chat-context");
   workspaceLabel = el("span", "clip");
-  workspaceButton = button("원본 채팅 열기", "context-workspace", "branch");
-  streamButton = button("실시간 응답 연결", "context-stream", "activity");
-  optionRevision = 0;
-  changingOption = false;
-  options = createOptions(
-    async (key, value, version) => {
-      if (
-        !this.id ||
-        this.disposed ||
-        doc.readOnly ||
-        !online ||
-        !valid ||
-        this.changingOption ||
-        this.settings?.version !== version ||
-        sending.has(this.id)
-      )
-        throw Error("conflict");
-      this.changingOption = true;
-      ++this.optionRevision;
-      this.update();
-      try {
-        const result = await orca.plugin.request("grid.options", {
-          id: this.id,
-          action: "set",
-          key,
-          value,
-          version,
-        });
-        if (!this.disposed) this.settings = result;
-      } finally {
-        this.changingOption = false;
-        this.optionsRead = 0;
-        if (!this.disposed) this.update();
-      }
-    },
-    () => this.openOriginal(),
-  );
+  workspaceButton = button("원본 작업 공간 열기", "context-workspace", "branch");
+  get canOpenWorkspace() {
+    return !!(
+      this.id &&
+      lookup.has(this.id) &&
+      this.scope &&
+      this.queueView?.key &&
+      valid &&
+      online &&
+      !this.disposed &&
+      !this.stale &&
+      !this.node.hidden
+    );
+  }
   async openOriginal() {
-    if (!this.id || !this.queueView?.key || this.disposed || !online) throw Error("unavailable");
-    await orca.plugin.request("grid.reveal", { id: this.id, key: this.queueView.key });
+    const id = this.id;
+    const key = this.queueView?.key;
+    if (!id || !key || !this.canOpenWorkspace) throw Error("unavailable");
+    await orca.plugin.request("grid.reveal", { id, key });
   }
   fileNotice = "";
   openingFile = false;
@@ -599,15 +494,13 @@ class Cell {
       href && scope
         ? { id, scope, href, ...(fromChange ? { fromChange: true as const } : {}) }
         : undefined;
-    // A streaming update can replace the message DOM while file metadata is in flight.
     const currentLink = () => {
       if (this.disposed || this.id !== id || this.scope !== scope) return;
       if (container.contains(button) && (!fromChange || button.matches(changedRow))) return button;
-      return Array.from(container.querySelectorAll<HTMLButtonElement>(selector)).find(
-        (candidate) =>
-          href
-            ? candidate.dataset.fileHref === href && (!fromChange || candidate.matches(changedRow))
-            : !!key && candidate.dataset.attachmentKey === key,
+      return Array.from(container.querySelectorAll<HTMLButtonElement>(selector)).find((candidate) =>
+        href
+          ? candidate.dataset.fileHref === href && (!fromChange || candidate.matches(changedRow))
+          : !!key && candidate.dataset.attachmentKey === key,
       );
     };
     const fail = (error: unknown) => {
@@ -707,38 +600,26 @@ class Cell {
   bottom = button("최신 메시지", "latest", "down");
   foot = el("div", "foot");
   queueView?: QueueView;
-  queueOffline = false;
-  queueRevision = 0;
-  queueKeys = new Map<string, string>();
-  attachments: ReturnType<typeof createAttachments>;
   reply = createReply(
     () => {
       const agent = this.id && lookup.get(this.id)?.agent;
       return agent ? agent[0].toUpperCase() + agent.slice(1) : "Agent";
     },
     () => {
-      if (!this.id || this.disposed) return;
+      if (!this.id || this.disposed || this.restoring) return;
       this.draft.reply = this.reply.snapshot() ?? undefined;
       this.backup();
+      this.update();
     },
   );
-  queue = createQueue(
-    (action, card, editId, text, files, move) =>
-      this.queueAction(action, card, editId, text, files, move),
-    () => {
-      if (!this.disposed && !this.input.disabled && active === this.index && !this.node.hidden)
-        this.input.focus({ preventScroll: true });
-    },
-  );
+  queue = createQueue(() => this.openOriginal());
   where = el("span", "where clip");
   state = el("span", "state clip");
   send = button("메시지 전송", "send", "send");
-  stop = button("에이전트 중지", "stop", "stop");
-  stopping = false;
-  turnKey?: string;
-  live = false;
   observedState?: string;
   note = el("div", "note");
+  noteText = el("span");
+  acknowledge = el("button", "ack");
   index: number;
   stale = "";
   stamp = "";
@@ -871,48 +752,43 @@ class Cell {
     };
     this.observer = new ResizeObserver(() => this.end());
     this.observer.observe(this.stream);
-    this.node.addEventListener("keydown", this.questions.keydown);
     for (const type of ["click", "auxclick", "contextmenu"] as const)
       this.questions.node.addEventListener(type, (event) => this.openFile(event));
     const compose = this.compose;
     const meta = el("div", "meta");
     this.note.setAttribute("role", "status");
-    this.attachments = createAttachments(this.input, compose, () => {
-      if (!this.id) return;
-      this.draft.files = this.attachments.items();
+    this.acknowledge.type = "button";
+    this.acknowledge.onclick = (event) => {
+      if (!event.isTrusted || this.disposed || this.acknowledge.hidden || !writeable()) return;
+      this.draft.uncertain = undefined;
+      this.draft.reviewAttachments = undefined;
+      this.draft.note = undefined;
       this.backup();
-      if (!this.draft.uncertain) this.draft.note = undefined;
       this.update();
-      this.end();
+      this.input.focus({ preventScroll: true });
+    };
+    this.note.append(this.noteText, this.acknowledge);
+    protectPaste(this.input, compose, (message) => {
+      this.draft.note = message;
+      this.update();
     });
-    meta.append(
-      this.attachments.button,
-      this.options.permission,
-      this.where,
-      this.state,
-      this.options.model,
-      this.send,
-      this.stop,
-    );
-    compose.append(this.reply.node, this.attachments.node, this.suggestion.node, meta);
+    meta.append(this.workspaceButton, this.where, this.state, this.send);
+    compose.append(this.reply.node, this.input, meta);
     this.workspaceButton.append(this.workspaceLabel);
     this.workspaceButton.onclick = (e) => {
       if (!e.isTrusted || e.detail > 1 || this.disposed || !this.id) return;
       const draft = this.draft;
       void this.openOriginal().catch(() => {
         if (!this.disposed && draft === this.draft) {
-          draft.note = "원본 채팅을 열지 못했어요.";
+          draft.note = "원본 작업 공간을 열지 못했어요.";
           this.update();
         }
       });
     };
-    this.streamButton.onclick = (e) => {
-      if (e.isTrusted) connectionDialog();
-    };
-    this.context.append(this.workspaceButton, this.streamButton);
-    this.foot.append(this.questions.node, this.queue.node, this.note, compose, this.context);
+    this.foot.append(this.questions.node, this.queue.node, this.note, compose);
     this.node.append(this.head, this.empty, this.body, this.foot);
     this.input.rows = 1;
+    this.input.placeholder = "무엇이든 물어보세요.";
     const remember = () => {
       if (this.loaded) this.draft.position = [this.input.selectionStart, this.input.selectionEnd];
     };
@@ -921,7 +797,7 @@ class Cell {
       remember();
       if (this.id) {
         this.draft.text = this.input.value;
-        if (!this.draft.uncertain) this.draft.note = undefined;
+        this.draft.note = undefined;
         this.backup();
         this.update();
         this.grow();
@@ -929,7 +805,6 @@ class Cell {
     };
     this.input.addEventListener("compositionstart", () => {
       this.editing = true;
-      this.suggestion.update();
     });
     const finishComposition = () => {
       if (!this.editing) return;
@@ -946,41 +821,21 @@ class Cell {
     this.input.onselect = remember;
     this.input.oninput = syncInput;
     this.input.onkeydown = (e) => {
-      if (this.slash.keydown(e)) return;
       if (
-        e.isTrusted &&
+        e.key === "Enter" &&
+        (e.metaKey || e.ctrlKey) &&
+        !e.altKey &&
+        !e.shiftKey &&
         !this.editing &&
         !e.isComposing &&
         e.keyCode !== 229 &&
-        !e.altKey &&
         !menuOpen()
       ) {
-        if (
-          e.key === "Escape" &&
-          this.turnKey &&
-          !this.reply.active() &&
-          !zoomed &&
-          !e.metaKey &&
-          !e.ctrlKey &&
-          !e.shiftKey
-        ) {
-          e.preventDefault();
-          e.stopPropagation();
-          if (!e.repeat) void this.interrupt(true);
-          return;
-        }
-        if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-          e.preventDefault();
-          e.stopPropagation();
-          if (!e.repeat) {
-            if (e.shiftKey || (!this.input.value.trim() && !this.attachments.items().length))
-              void this.steerHead();
-            else void this.submit(true);
-          }
-          return;
-        }
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.isTrusted && !e.repeat) void this.submit(true);
+        return;
       }
-      if (!this.editing && !menuOpen() && this.suggestion.keydown(e)) return;
       if (
         !this.editing &&
         !e.isComposing &&
@@ -989,7 +844,6 @@ class Cell {
         !e.altKey &&
         !e.metaKey &&
         !e.ctrlKey &&
-        !this.attachments.items().length &&
         (e.key === "ArrowUp" || e.key === "ArrowDown") &&
         (this.recalled || (!this.input.value && e.key === "ArrowUp")) &&
         visualEdge(this.input, e.key === "ArrowUp" ? "start" : "end")
@@ -1025,35 +879,11 @@ class Cell {
     this.send.onclick = (e) => {
       if (e.isTrusted && e.detail < 2) void this.submit();
     };
-    this.stop.onclick = (e) => {
-      if (e.isTrusted && e.detail < 2) void this.interrupt();
-    };
-    this.send.title = "Enter로 전송 · Shift+Enter로 줄바꿈";
     this.update();
   }
   grow() {
     this.input.style.height = "auto";
     this.input.style.height = this.input.scrollHeight + "px";
-  }
-  refreshSuggestion() {
-    const allowed =
-      this.id &&
-      this.live &&
-      online &&
-      !this.stale &&
-      !this.disposed &&
-      !this.editing &&
-      !this.changingOption &&
-      this.questions.node.hidden &&
-      !this.queue.editing() &&
-      !this.queueView?.cards.length &&
-      !this.queueView?.pause &&
-      !this.attachments.items().length &&
-      !this.draft.uncertain &&
-      !sending.has(this.id) &&
-      this.observedState === "done" &&
-      this.promptSuggestion?.id !== this.submittedSuggestion;
-    this.suggestion.update(allowed ? this.promptSuggestion : undefined);
   }
   end() {
     if (this.following && !this.disposed) {
@@ -1084,7 +914,6 @@ class Cell {
     this.draft = next;
     this.input.value = next.text;
     if (next.position) this.input.setSelectionRange(...next.position);
-    this.attachments.reset(next.files);
     if (next.reply) this.reply.set(next.reply.author, next.reply.text);
     else this.reply.clear();
     this.restoring = false;
@@ -1095,14 +924,9 @@ class Cell {
   dispose() {
     this.rememberDraft();
     void flushChat(this.draft);
-    this.slash.dispose();
     this.finder.dispose();
     this.workerDock.dispose();
     this.cancelOlder();
-    this.options.dispose();
-    this.attachments.dispose();
-    this.queue.dispose();
-    this.questions.dispose();
     this.cancelDrag();
     if (wantFocus === this) wantFocus = undefined;
     this.disposed = true;
@@ -1124,14 +948,10 @@ class Cell {
         icon("swap"),
       );
       this.input.setAttribute("aria-label", info + " 메시지 입력");
-      this.where.textContent = s ? subtitle(s) : "";
-      this.where.title = label;
-      this.workspaceLabel.textContent = s
-        ? [s.project, s.workspace]
-            .filter((name, i, parts) => name && parts.indexOf(name) === i)
-            .join(" · ")
-        : "";
-      this.workspaceButton.title = this.workspaceLabel.textContent + " · 원본 채팅 열기";
+      const location = s ? subtitle(s) : "";
+      this.where.textContent = this.workspaceLabel.textContent = location;
+      this.where.title = location;
+      this.workspaceButton.title = location + " · 원본 작업 공간 열기";
     }
     const working = s && (this.observedState ?? s.state) === "working";
     this.state.textContent =
@@ -1142,16 +962,17 @@ class Cell {
             (this.observedState ?? s.state) !== "idle"
           ? statusLabel(this.observedState ?? s.state)
           : "";
-    this.state.title = this.live ? "실시간 응답 연결됨" : "저장된 대화 자동 갱신";
-    this.context.hidden = !this.settings;
-    this.workspaceButton.disabled = !this.queueView?.key || !online;
-    this.streamButton.setAttribute("aria-pressed", String(this.live));
-    this.streamButton.title = this.state.title + " · 연결 설정";
-    this.streamButton.setAttribute("aria-label", this.streamButton.title);
+    this.state.title = "저장된 대화 자동 갱신";
+    const canOpen = this.canOpenWorkspace;
+    this.workspaceButton.hidden = !this.queueView?.key;
+    this.workspaceButton.disabled = !canOpen;
+    this.where.hidden = !this.workspaceButton.hidden;
     this.recentButton.hidden =
       this.index !== board.slots.indexOf(null) || !online || !sessions.length;
     this.recentButton.disabled = !writeable();
-    this.send.title = working ? "대기열에 추가 (Enter)" : "전송 (Enter) · 줄바꿈 (Shift+Enter)";
+    this.send.title = working
+      ? "대기열에 추가 (Enter) · 즉시 전달 (⌘+Enter 또는 Ctrl+Enter)"
+      : "전송 (Enter) · 줄바꿈 (Shift+Enter)";
     const mode = working ? "queued" : "send";
     if (this.send.dataset.mode !== mode) {
       this.send.dataset.mode = mode;
@@ -1167,230 +988,76 @@ class Cell {
     this.empty.hidden = !!s;
     this.body.hidden = this.foot.hidden = !s;
     const blocked = !s || doc.readOnly || !this.loaded || !!(id && sending.has(id));
-    this.questions.update(
-      this.question,
-      !blocked && online && valid && !this.stale && !!this.scope,
-    );
+    this.questions.update(this.question, canOpen);
+    this.queue.update(this.queueView, canOpen);
     this.compose.hidden = this.questions.blocking();
-    this.input.disabled = blocked || this.questions.blocking();
+    this.input.disabled = blocked || this.compose.hidden;
     this.reply.setDisabled(this.input.disabled);
-    this.where.hidden = !!this.settings;
-    this.state.hidden = !!this.settings && !this.stale;
-    this.options.update(
-      this.settings,
-      !this.input.disabled && online && !this.stale && !this.changingOption,
-      !!this.queueView?.key && online && !!s,
-    );
-    const hasFiles = this.attachments.items().length > 0;
-    this.refreshSuggestion();
-    this.attachments.setDisabled(
-      this.input.disabled || !this.queueView?.key || !!this.stale || !online,
-    );
+    const issue = textWarning(this.reply.value(this.input.value));
     this.send.disabled =
-      this.input.value.length > TEXT_LIMIT ||
-      this.changingOption ||
       this.input.disabled ||
       !online ||
       !!this.stale ||
-      (!this.input.value.trim() && !hasFiles) ||
-      sendRoute(this.draft, this.queueView?.key) === "blocked" ||
-      !!this.draft.uncertain;
-    this.stop.hidden =
-      !working || !this.turnKey || hasFiles || !!this.input.value.trim() || !!this.draft.uncertain;
-    this.stop.disabled = this.input.disabled || !online || !!this.stale || this.stopping;
-    this.send.hidden = !this.stop.hidden || !!this.draft.uncertain;
+      !!issue ||
+      !canSendDraft(this.draft, this.scope);
     if (wantFocus === this && !this.input.disabled) {
       wantFocus = undefined;
       if (this.index === active && !menuOpen() && document.activeElement === this.change)
         giveFocus(this.index);
     }
-    this.note.replaceChildren();
-    const warning =
+    const review = [
+      this.draft.uncertain ? "전송 여부가 불확실해요. 기록을 확인한 후 다시 보내세요." : "",
+      this.draft.reviewAttachments
+        ? "이전 초안에서 텍스트만 복원했어요. 파일은 원본 Orca에서 첨부하세요."
+        : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+    const message =
       this.stale ||
-      (this.draft.uncertain && this.draft.note) ||
-      this.backupWarning ||
+      review ||
       this.fileNotice ||
+      issue ||
       this.draft.note ||
-      (this.queueOffline && this.draft.scope
+      (this.draft.scope !== this.scope
         ? "대화 연결을 확인 중이에요. 초안은 그대로 유지돼요."
-        : this.queueOffline
-          ? "기본 대화 모드 · 대기열 연결 중"
-          : "") ||
-      (this.queueView?.cards.length ? "" : this.waitNotice) ||
-      "";
+        : "") ||
+      (this.queueView?.cards.length ? "" : this.waitNotice);
+    const warning = [message, this.backupWarning].filter(Boolean).join(" ");
     this.note.hidden = !warning;
-    this.note.classList.toggle("error", !!this.stale || !!this.draft.uncertain);
-    if (warning) this.note.textContent = warning;
-    if (id && this.draft.uncertain) {
-      const acknowledge = button("기록 확인함", "ack");
-      acknowledge.onclick = () => {
-        this.draft.uncertain = false;
-        this.backup();
-        this.draft.note = undefined;
-        this.update();
-      };
-      this.note.append(acknowledge);
+    this.note.classList.toggle("error", !!this.stale || !!review || !!issue);
+    if (this.noteText.textContent !== warning) this.noteText.textContent = warning;
+    this.acknowledge.hidden = !id || !review || message !== review;
+    if (!this.acknowledge.hidden) {
+      const label = this.draft.uncertain ? "기록 확인함" : "내용 확인함";
+      if (this.acknowledge.textContent !== label) this.acknowledge.textContent = label;
     }
-  }
-  async queueAction(
-    action: QueueAction,
-    card: QueueCard,
-    editId: string,
-    text?: string,
-    files?: Attachment[],
-    move?: QueueMove,
-  ): Promise<{ leaseMs?: number }> {
-    const id = this.id;
-    const key = this.queueKeys.get(editId) ?? this.queueView?.key;
-    if (!id || !key) throw Error("unavailable");
-    if (
-      action !== "release" &&
-      (this.disposed ||
-        doc.readOnly ||
-        !valid ||
-        !online ||
-        this.queueOffline ||
-        this.stale ||
-        !lookup.has(id))
-    )
-      throw Error("unavailable");
-    if (action === "acquire") this.queueKeys.set(editId, key);
-    try {
-      const execute = (attachments?: (number | string)[]) =>
-        orca.plugin.request(
-          "grid.queue",
-          {
-            id,
-            key,
-            action,
-            editId,
-            messageId: card.id,
-            fingerprint: card.fingerprint,
-            ...(move ? { move } : {}),
-            ...(attachments !== undefined ? { attachments } : {}),
-            ...(action === "sendAll" ? { batchKey: card.batchKey } : {}),
-            ...(action === "resume" ? { batchKey: card.pauseKey } : {}),
-            ...(text === undefined ? {} : { text }),
-          },
-          { timeoutMs: 30000 },
-        );
-      if (!files) return await execute();
-      let renewed = 0;
-      return await withUploads(id, files, execute, async () => {
-        if (this.disposed || !online || key !== this.queueView?.key || doc.readOnly || !valid)
-          throw Error("session changed");
-        if (Date.now() - renewed > 25000) {
-          await this.queueAction("renew", card, editId);
-          renewed = Date.now();
-        }
-      });
-    } finally {
-      if (action === "release") this.queueKeys.delete(editId);
-      if (!this.disposed && action !== "acquire" && action !== "renew") {
-        this.queueRevision++;
-        this.version = undefined;
-        if (!cells.some((c) => c.queue.editing())) operationError = "";
-        void this.refresh(true);
-      }
-    }
-  }
-  appendReply(patch: ReplyAppend) {
-    if (
-      this.disposed ||
-      !this.live ||
-      this.readPending ||
-      this.stale ||
-      this.id !== patch.id ||
-      !this.liveRevision ||
-      this.liveRevision !== patch.from ||
-      !this.scope
-    )
-      return false;
-    const index = this.entries.findIndex((entry) => entry.itemId === patch.itemId);
-    const item = this.entries[index];
-    if (
-      !item ||
-      item.kind !== "message" ||
-      item.role !== patch.role ||
-      item.shortened ||
-      !item.text ||
-      item.text.length !== patch.offset ||
-      typeof patch.text !== "string" ||
-      patch.offset + patch.text.length > 100000
-    )
-      return false;
-    this.liveRevision = patch.to;
-    if (!patch.text) return true;
-    // A normal poll still verifies the complete page, even if an event was lost.
-    this.version = undefined;
-    this.entries[index] = { ...item, text: item.text + patch.text };
-    const scroll = this.stream.scrollTop;
-    this.renderHistory();
-    if (this.following) this.end();
-    else this.stream.scrollTop = scroll;
-    return true;
   }
   async refresh(force = false) {
     const id = this.id;
     const s = id && lookup.get(id);
     if (!id || !s || this.disposed || !online || this.node.hidden) return;
-    if (!this.changingOption && Date.now() - this.optionsRead > 8000) {
-      this.optionsRead = Date.now();
-      const generation = ++this.optionRevision;
-      void requestSlot()
-        .then(() => {
-          if (this.disposed || generation !== this.optionRevision) return;
-          return orca.plugin.request("grid.options", { id, action: "get" });
-        })
-        .then(
-          (settings) => {
-            if (!this.disposed && generation === this.optionRevision) {
-              this.settings = settings;
-              this.update();
-            }
-          },
-          () => {
-            if (!this.disposed && generation === this.optionRevision) {
-              this.settings = undefined;
-              this.update();
-            }
-          },
-        );
-    }
     if (this.readPending) {
       this.again = this.again || force;
       return;
     }
     const stamp = s.updatedAt + "-" + s.state;
     const age = Date.now() - this.lastRead;
-    if (
-      !force &&
-      this.loaded &&
-      stamp === this.stamp &&
-      age <
-        (this.question?.pending
+    const interval =
+      s.state === "working" || this.observedState === "working" || this.queueView?.cards.length
+        ? 440
+        : this.question
           ? 800
-          : this.queueView?.pause && this.queueView.cards.length
-            ? 350
-            : this.live
-              ? 5000
-              : s.state === "working" ||
-                  this.observedState === "working" ||
-                  this.queueView?.cards.length
-                ? 440
-                : this.queueOffline
-                  ? 5000
-                  : 12500)
-    )
-      return;
+          : this.scope
+            ? 12500
+            : 5000;
+    if (!force && this.loaded && stamp === this.stamp && age < interval) return;
     if (!force && this.stale && age < 6500) return;
     this.readPending = true;
-    const revision = this.queueRevision;
     try {
       const data = await readWithRetry(async () => {
         await requestSlot();
         if (this.disposed || this.id !== id || !lookup.has(id)) throw { code: "cancelled" };
-        // The queued read already covers all stream notifications seen before dispatch.
         this.again = false;
         return orca.plugin.request(
           "grid.read",
@@ -1399,17 +1066,10 @@ class Cell {
         );
       });
       if (this.disposed || data.id !== this.id || !lookup.has(id)) return;
-      if (revision !== this.queueRevision) {
-        this.again = true;
-        return;
-      }
       this.lastRead = Date.now();
       this.stamp = stamp;
       this.stale = "";
-      if (data.unchanged) {
-        this.liveRevision = data.liveRevision;
-        return;
-      }
+      if (data.unchanged) return;
       if (this.editing && data.scope && this.draft.scope !== data.scope) {
         this.stale = "대화가 바뀌었어요. 입력 조합을 마치면 새 대화를 불러와요.";
         this.version = undefined;
@@ -1419,7 +1079,7 @@ class Cell {
       const first = !this.loaded || this.draft !== nextDraft;
       if (first && data.scope && data.draftKey && !doc.readOnly) {
         await restoreChat(nextDraft, JSON.stringify([storageKey, id, data.draftKey]));
-        if (this.disposed || revision !== this.queueRevision || !lookup.has(id)) {
+        if (this.disposed || !lookup.has(id)) {
           this.again = true;
           return;
         }
@@ -1468,21 +1128,10 @@ class Cell {
         }
       }
       this.entries = data.entries;
-      this.live = !!data.live;
-      this.promptSuggestion = data.promptSuggestion;
       this.question = data.question;
-      this.turnKey = data.turnKey;
       this.observedState = data.state;
-      this.queueOffline = !data.queue;
       this.queueView = data.queue;
-      this.queue.update(
-        this.queueView?.cards ?? [],
-        !!data.queue && valid && !doc.readOnly,
-        this.queueView?.pause,
-        (data.state ?? s.state) === "working",
-      );
       this.version = data.version;
-      this.liveRevision = data.liveRevision;
       this.loaded = true;
       this.renderState = {
         state: data.state ?? s.state,
@@ -1507,12 +1156,6 @@ class Cell {
       if (errorCode(e) === "cancelled" || (errorCode(e) === "rate_limited" && this.loaded)) return;
       if (errorCode(e) === "conflict" && !this.stale) this.again = true;
       this.stale = describeError(e);
-      this.queue.update(
-        this.queueView?.cards ?? [],
-        false,
-        this.queueView?.pause,
-        s.state === "working",
-      );
       this.version = undefined;
       announce();
     } finally {
@@ -1532,7 +1175,7 @@ class Cell {
       ...this.renderState,
       context: this.id && this.scope ? { id: this.id, scope: this.scope } : undefined,
       onReply:
-        doc.readOnly || !this.queueView?.key || !this.scope
+        doc.readOnly || this.draft.scope !== this.scope
           ? undefined
           : (author, text, row) => {
               if (
@@ -1722,177 +1365,53 @@ class Cell {
       }
     }
   }
-  steering = false;
-  async steerHead() {
-    const head = this.queueView?.cards[0];
-    if (
-      !head?.sendable ||
-      head.status ||
-      this.queueView?.pause ||
-      this.queue.editing() ||
-      this.steering ||
-      this.input.disabled ||
-      this.queue.node.querySelector("[aria-busy=true]")
-    )
-      return;
-    this.steering = true;
-    try {
-      await this.queueAction("send", head, newId());
-    } catch (e) {
-      if (!this.disposed) {
-        this.draft.note = describeError(e);
-        this.update();
-      }
-    } finally {
-      this.steering = false;
-    }
-  }
-  async interrupt(shortcut = false) {
-    const id = this.id,
-      turnKey = this.turnKey;
-    if (
-      !id ||
-      !turnKey ||
-      (!shortcut && this.stop.hidden) ||
-      this.stop.disabled ||
-      doc.readOnly ||
-      this.disposed ||
-      this.stopping
-    )
-      return;
-    const draft = this.draft;
-    this.stopping = true;
-    this.update();
-    try {
-      await orca.plugin.request("grid.stop", { id, turnKey });
-    } catch {
-      draft.note = "작업 상태가 바뀌었을 수 있어요. 원본 채팅에서 확인하세요.";
-    } finally {
-      this.stopping = false;
-      if (!this.disposed) {
-        this.update();
-        void this.refresh(true);
-      }
-    }
-  }
   async submit(steer = false) {
-    if (this.slash.busy()) return;
     const id = this.id;
     const owner = this.draft;
     const draft = this.input.value;
-    const files = this.attachments.items();
-    const key = this.queueView?.key;
-    const route = sendRoute(owner, key);
     if (
       !id ||
       this.disposed ||
+      this.editing ||
       this.send.disabled ||
-      doc.readOnly ||
+      !writeable() ||
       !online ||
+      this.stale ||
       !lookup.has(id) ||
       sending.has(id) ||
-      (!draft.trim() && !files.length) ||
-      route === "blocked" ||
-      owner.uncertain
+      !canSendDraft(owner, this.scope)
     )
       return;
-    if (draft.trimStart().startsWith("/")) {
-      const canRun = () =>
-        !this.disposed &&
-        this.id === id &&
-        owner === this.draft &&
-        key === this.queueView?.key &&
-        this.input.value === draft &&
-        online &&
-        valid &&
-        !doc.readOnly &&
-        !sending.has(id);
-      const command = await this.slash.submit({
-        id,
-        key,
-        text: draft,
-        attached: !!(files.length || owner.reply),
-        canRun,
-      });
-      if (command) {
-        if (command.accepted && owner === this.draft && this.input.value === draft) {
-          this.input.value = "";
-          this.input.dispatchEvent(new Event("input"));
-        }
-        if (command.note && owner === this.draft) owner.note = command.note;
-        if (!this.disposed) this.update();
-        return;
-      }
-      if (!canRun()) return;
-    }
-    if (steer && !key) {
-      owner.note = "이 채팅에서 즉시 전달하려면 로컬 연결이 필요해요.";
-      this.update();
-      return;
-    }
     const text = this.reply.value(draft);
-    const suggestionAtSend = this.promptSuggestion?.id;
-    if (text.length > 16000) {
-      owner.note = "인용문을 포함한 메시지가 16,000자를 넘어요. 내용을 줄인 뒤 보내세요.";
-      this.update();
-      return;
-    }
+    if (!draft.trim() || textWarning(text)) return;
     const wasFocused =
       this.input === document.activeElement || this.send === document.activeElement;
     this.receipt = undefined;
     this.waitNotice = "";
     sending.add(id);
-    let dispatched = false;
-    owner.note = files.length ? "첨부파일 업로드 중…" : "전송 중…";
+    owner.note = "전송 중…";
     controls();
     try {
-      const nonce = newId();
-      const dispatch = async (parts?: (number | string)[]) => {
-        if (
-          this.disposed ||
-          owner !== this.draft ||
-          !online ||
-          doc.readOnly ||
-          !valid ||
-          !lookup.has(id)
-        )
-          throw Error("session changed");
-        if (parts) {
-          if (
-            !key ||
-            key !== this.queueView?.key ||
-            !parts.every((p): p is string => typeof p === "string")
-          )
-            throw Error("session changed");
-          dispatched = true;
-          return orca.plugin.request(
-            "grid.sendFiles",
-            { id, text, nonce, attachments: parts, key, ...(steer ? { steer: true } : {}) },
-            { timeoutMs: 32000 },
-          );
-        }
-        dispatched = true;
-        return orca.plugin.request("grid.send", { id, text, nonce }, { timeoutMs: 32000 });
-      };
-      const response = files.length
-        ? await withUploads(id, files, dispatch, async () => {
-            if (this.disposed || owner !== this.draft || key !== this.queueView?.key || !online)
-              throw Error("session changed");
-          })
-        : await dispatch(route === "native" ? [] : undefined);
+      const response = await orca.plugin.request(
+        "grid.send",
+        {
+          id,
+          text,
+          nonce: newId(),
+          ...(owner.scope !== undefined ? { scope: owner.scope } : {}),
+          ...(steer ? { steer: true } : {}),
+        },
+        { timeoutMs: 32000 },
+      );
       if (!response.accepted || response.id !== id) throw Error();
       owner.text = "";
-      owner.files = [];
       owner.reply = undefined;
       owner.note = undefined;
       owner.position = undefined;
       this.backup(owner);
       if (owner !== this.draft || this.disposed) return;
-      this.submittedSuggestion = suggestionAtSend;
-      if (this.promptSuggestion?.id === suggestionAtSend) this.promptSuggestion = undefined;
       this.reply.clear();
       this.recalled = undefined;
-      if (files.length) this.attachments.reset([]);
       if (this.input.value === draft) this.input.value = "";
       const receipt =
         response.delivery === "admitted_queued"
@@ -1912,13 +1431,12 @@ class Cell {
       }, 3500);
     } catch (e) {
       const code = (e as { code?: string }).code;
-      if (!dispatched) owner.note = "전송을 준비하지 못했어요. 초안을 유지했어요.";
-      else if (["invalid_params", "not_permitted", "too_large"].includes(code || ""))
+      if (["invalid_params", "not_permitted", "too_large"].includes(code || ""))
         owner.note = describeError(e);
       else {
         owner.uncertain = true;
+        owner.note = undefined;
         this.backup(owner);
-        owner.note = "전송 여부가 불확실해요. 기록을 확인한 후 다시 보내세요. ";
       }
     } finally {
       sending.delete(id);
@@ -1928,7 +1446,6 @@ class Cell {
         if (
           wasFocused &&
           owner === this.draft &&
-          !this.queue.editing() &&
           active === this.index &&
           !menuOpen() &&
           !rail.node.contains(document.activeElement)
@@ -1940,29 +1457,6 @@ class Cell {
   }
 }
 
-let visibleKey: string | undefined;
-let visibleAt = 0;
-function reportVisible() {
-  const ids =
-    muted || document.hidden ? [] : cells.flatMap((c) => (c.id && !c.node.hidden ? [c.id] : []));
-  // The worker lease lasts 30 s. Renew early and send every visibility change immediately.
-  const key = JSON.stringify(ids);
-  const now = performance.now();
-  if (key === visibleKey && now - visibleAt < 10000) return;
-  visibleKey = key;
-  visibleAt = now;
-  void orca.plugin.request("grid.visible", { ids }).catch(() => {
-    if (visibleKey === key && visibleAt === now) visibleKey = undefined;
-  });
-}
-orca.plugin.on("grid.changed", ({ ids, appends }) => {
-  if (muted || document.hidden || !Array.isArray(ids)) return;
-  for (const c of cells) {
-    if (!c.id || !ids.includes(c.id) || c.node.hidden) continue;
-    const patch = appends?.find((item) => item.id === c.id);
-    if (!patch || !c.appendReply(patch)) void c.refresh(true);
-  }
-});
 function position() {
   disposeLayout();
   cells.forEach((cell, i) => {
@@ -1977,7 +1471,6 @@ function position() {
     cell.zoom.replaceChildren(icon(zoomed ? "shrink" : "zoom"));
   });
   const shown = cells.filter((c) => !c.node.hidden);
-  reportVisible();
   const n = shown.length;
   if (!n) return;
   if (railButton.parentElement !== shown[0].head) shown[0].head.prepend(railButton);
@@ -2040,7 +1533,7 @@ function canReceiveLayout() {
     !menuOpen() &&
     !root.matches(".dragging") &&
     !root.querySelector("[data-grid-divider]:active, .choose:active") &&
-    !cells.some((c) => c.editing || c.queue.editing() || c.changingOption)
+    !cells.some((c) => c.editing)
   );
 }
 
@@ -2098,18 +1591,8 @@ async function load(text: string) {
     sharedLayout.refresh();
   }
 }
-const welcome = offerStreamWelcome(
-  () =>
-    !muted &&
-    online &&
-    writeable() &&
-    !menuOpen() &&
-    !document.hidden &&
-    board.slots.every((slot) => !slot),
-);
 function poll(force = false): Promise<void> {
   if (listFlight) return listFlight;
-  reportVisible();
   listFlight = (async () => {
     try {
       const data = await readWithRetry(async () => {
@@ -2134,7 +1617,6 @@ function poll(force = false): Promise<void> {
       controls();
     }
     for (const c of cells) void c.refresh(force);
-    void welcome();
   })();
   return listFlight;
 }
@@ -2191,8 +1673,7 @@ const draftFlush = orca.on?.("editor.flush", flushDrafts);
 window.addEventListener("blur", () => void flushDrafts());
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) void flushDrafts();
-  reportVisible();
-  if (!document.hidden) {
+  else {
     sharedLayout?.refresh();
     void poll(true);
   }
@@ -2205,7 +1686,6 @@ window.addEventListener(
     draftFlush?.dispose();
     muted = true;
     sharedLayout?.dispose();
-    reportVisible();
     disposeLayout();
     cells.forEach((c) => c.dispose());
     filesPane.dispose();

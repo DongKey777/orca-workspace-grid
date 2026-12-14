@@ -1,11 +1,10 @@
-import { createHash, createHmac, randomBytes } from "node:crypto";
+import { createHash } from "node:crypto";
 import { isUtf8 } from "node:buffer";
 import { constants } from "node:fs";
 import { access, lstat, open, realpath } from "node:fs/promises";
 import { readRasterImageDimensions } from "./raster.mjs";
 
 export const maxBytes = 512 * 1024;
-const revisionKey = randomBytes(32);
 const privateParts = new Set([
   ".git",
   ".ssh",
@@ -82,9 +81,9 @@ function sameFile(a, b) {
 
 // The caller has already authorized this worktree and resolved links within it.
 // Bind the bounded read to that exact regular file, even if a parent or leaf changes.
-export async function readSideFile(target, signal, grant) {
+export async function readSideFile(target, signal, editable = false) {
   const { path } = target;
-  const unsupported = (reason) => ({ preview: { ...target, kind: "unsupported", reason } });
+  const unsupported = (reason) => ({ ...target, kind: "unsupported", reason });
   if (sensitive(path)) return unsupported("private");
   const profile = process.env.ORCA_USER_DATA_PATH;
   if (profile) {
@@ -122,9 +121,8 @@ export async function readSideFile(target, signal, grant) {
       data.subarray(0, 5).equals(Buffer.from("%PDF-"))
     )
       preview.pdf = true;
-    let disk;
     if (
-      grant &&
+      editable &&
       preview.kind === "text" &&
       before.mode & 0o222n &&
       !/\r(?!\n)/.test(preview.text) &&
@@ -134,30 +132,13 @@ export async function readSideFile(target, signal, grant) {
         () => false,
       ))
     ) {
-      disk = data.toString("utf8");
       preview.contentHash = createHash("sha256")
         .update(preview.text.replace(/\r\n/g, "\n"))
-        .digest("hex");
-      // Never trust a path supplied with a save. Bind a worker-private token to
-      // the exact file the requesting panel saw, including BOM and line endings.
-      preview.revision = createHmac("sha256", revisionKey)
-        .update(
-          JSON.stringify([
-            grant,
-            path,
-            before.dev.toString(),
-            before.ino.toString(),
-            before.ctimeNs.toString(),
-          ]),
-        )
-        .update(data)
         .digest("hex");
     }
     await verify();
     // Escaped JSON, especially a run of quotes or tabs, can exceed the bridge budget.
-    return Buffer.byteLength(JSON.stringify(preview)) < 850000
-      ? { preview, disk }
-      : unsupported("large");
+    return Buffer.byteLength(JSON.stringify(preview)) < 850000 ? preview : unsupported("large");
   } finally {
     await handle.close();
   }

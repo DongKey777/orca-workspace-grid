@@ -42,7 +42,6 @@ export function parseDraft(metadata: string | undefined, text: string): FileDraf
       (data.original === undefined ||
         (typeof data.original === "string" && /^[a-f0-9]{64}$/.test(data.original)))
     )
-      // Neither a prior panel's revision token nor a stale chat scope authorizes a write.
       return { text, source: { id: data.id, href: data.href, scope: "" }, original: data.original };
   } catch {}
 }
@@ -83,7 +82,7 @@ export class FileRecovery {
       this.metadata = this.box.metadata;
       return draft;
     } catch {
-      this.issue = "저장된 복구본을 읽지 못했어요. 닫기 전에 파일을 저장하세요.";
+      this.issue = "저장된 복구본을 읽지 못했어요. 닫기 전에 편집 내용을 따로 보관하세요.";
     }
   }
 
@@ -96,14 +95,14 @@ export class FileRecovery {
       code === "conflict"
         ? "다른 창의 복구본을 유지했어요. 이 창의 편집 내용은 따로 저장하세요."
         : code === "too_large"
-          ? "복구본의 저장 한도를 넘었어요. 사본을 저장하세요."
-          : "변경사항을 백업할 수 없어요. 닫기 전에 파일을 저장하세요.";
+          ? "복구본의 저장 한도를 넘었어요. 편집 내용을 따로 보관하세요."
+          : "변경사항을 백업할 수 없어요. 닫기 전에 편집 내용을 따로 보관하세요.";
     this.report();
   }
 
   capture(copy: WorkingCopy) {
     if (!this.available) return;
-    if (!copy.dirty && !copy.pending) {
+    if (!copy.dirty) {
       if (this.last !== undefined) void this.clear();
       return;
     }

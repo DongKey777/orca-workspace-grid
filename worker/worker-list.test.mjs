@@ -3,7 +3,6 @@ import { createHash } from "node:crypto";
 import { createGrid } from "./grid.mjs";
 import { rosterFor } from "./history-detail.mjs";
 import { workerList } from "./worker-list.mjs";
-import { mergeEvent } from "./stream.mjs";
 
 const sessionId = "host_session1";
 const id = "test_chat";
@@ -58,7 +57,7 @@ const page = {
     tool(113),
   ],
 };
-function setup(live) {
+function setup() {
   const h = createHash("sha256").update(sessionId).digest("hex");
   const leaf = [
     h.slice(0, 8),
@@ -78,34 +77,31 @@ function setup(live) {
   return createGrid(
     async () => ({ runtimeId: "local", agents: [agent] }),
     async () => ({ ok: true, page }),
-    live ? { watch: () => page, reconcile() {} } : undefined,
   );
 }
 test("system announcements map child activity to one named agent without splitting parent history", async () => {
-  for (const live of [false, true]) {
-    const view = await setup(live).read({ id, limit: 100 }, undefined, "panel");
-    assert.deepEqual(view, JSON.parse(JSON.stringify(view)));
-    assert.equal(view.entries.filter((e) => e.kind === "tool").length, 2);
-    const notices = view.entries.filter((e) => e.roster);
-    assert.equal(notices.length, 1);
-    const info = notices[0].roster[0];
-    assert.equal(info.label, "review");
-    assert.equal(info.state, "working");
-    assert.ok(info.groupKey);
-    assert.equal(view.workers.length, 1);
-    assert.equal(view.workers[0].key, info.key);
-    assert.equal(
-      view.entries.filter((e) => e.agentKey === info.key && e.agentLabel === "review").length,
-      110,
-    );
-    assert.doesNotMatch(
-      JSON.stringify(view),
-      /Ran subagent|private-agent-id|private-task-id|private-group/,
-    );
-  }
+  const view = await setup().read({ id, limit: 100 }, undefined, "panel");
+  assert.deepEqual(view, JSON.parse(JSON.stringify(view)));
+  assert.equal(view.entries.filter((e) => e.kind === "tool").length, 2);
+  const notices = view.entries.filter((e) => e.roster);
+  assert.equal(notices.length, 1);
+  const info = notices[0].roster[0];
+  assert.equal(info.label, "review");
+  assert.equal(info.state, "working");
+  assert.ok(info.groupKey);
+  assert.equal(view.workers.length, 1);
+  assert.equal(view.workers[0].key, info.key);
+  assert.equal(
+    view.entries.filter((e) => e.agentKey === info.key && e.agentLabel === "review").length,
+    110,
+  );
+  assert.doesNotMatch(
+    JSON.stringify(view),
+    /Ran subagent|private-agent-id|private-task-id|private-group/,
+  );
 });
 test("a plain message that looks like a fallback is preserved", async () => {
-  const grid = setup(false);
+  const grid = setup();
   const row = message(114, {
     kind: "message",
     role: "system",
@@ -146,37 +142,6 @@ test("host children supersede tasks, primary commands and stale dock rows are no
   assert.equal(workers.length, 1);
   assert.equal(workers[0].state, "failed");
 });
-test("live roster survives eviction, explicit removal and reset retire old data", () => {
-  const prior = { ...page, items: [notice, ...Array.from({ length: 199 }, (_, i) => tool(i + 3))] };
-  const batch = {
-    type: "batch",
-    sessionId,
-    batch: {
-      cursor: { epoch: "epoch", sequence: 202 },
-      items: [tool(202)],
-      submissions: [],
-      removedItemIds: [],
-    },
-  };
-  const merged = mergeEvent(prior, batch);
-  assert.equal(merged.items.length, 200);
-  assert.equal(rosterFor(merged).get(member.id).label, "review");
-  assert.deepEqual(merged.backgroundTasks, backgroundTasks);
-  const removed = mergeEvent(merged, {
-    ...batch,
-    backgroundTasks: null,
-    batch: { ...batch.batch, removedItemIds: [notice.itemId] },
-  });
-  assert.equal(removed.backgroundTasks, null);
-  assert.equal(rosterFor(removed).size, 0);
-  const reset = mergeEvent(merged, {
-    type: "reset",
-    sessionId,
-    page: { sessionId, epoch: "next", items: [] },
-  });
-  assert.equal(rosterFor(reset).size, 0);
-});
-
 test("an idle child is not a success and settled cancellations stay distinct from failures", () => {
   const children = [
     { id: "idle", kind: "agent", state: "done", membership: "live" },

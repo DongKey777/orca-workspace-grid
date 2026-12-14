@@ -78,7 +78,6 @@ export function createFind(call, targetFor) {
     const { epoch } = await tail(call, target, 1, signal);
     if (!epoch || chatScope(target, epoch) !== scope) refuse();
     // Count settled prose before the first displayed journal sequence.
-    // Live text, reasoning and tool outputs are searched in the renderer instead.
     const result = await call(
       runtimeId,
       "agentSession.find",

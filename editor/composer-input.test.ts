@@ -1,15 +1,17 @@
 import { assert, test } from "orca/testing";
-import { recallItems, shouldAttachText, TEXT_LIMIT } from "./composer-input";
+import { recallItems, textWarning, TEXT_LIMIT } from "./composer-input";
 
-test("pastes follow both Orca's UTF-8 threshold and the composer's remaining capacity", () => {
-  assert.equal(shouldAttachText("", TEXT_LIMIT), false);
-  assert.equal(shouldAttachText("a".repeat(TEXT_LIMIT), 0), false);
-  assert.equal(shouldAttachText("a".repeat(TEXT_LIMIT), 1), true);
-  assert.equal(shouldAttachText("가".repeat(10922) + "a", 0), false);
-  assert.equal(shouldAttachText("가".repeat(10922) + "ab", 0), true);
-  assert.equal(shouldAttachText("🙂".repeat(8000), 0), false);
-  assert.equal(shouldAttachText("🙂".repeat(8001), 0), true);
-  assert.equal(shouldAttachText("a".repeat(40000), 0), true);
+test("text limits include the quoted prefix and never split the draft", () => {
+  assert.equal(textWarning("가".repeat(TEXT_LIMIT)), "");
+  assert.ok(textWarning("🙂".repeat(8000) + "끝").includes("16,000"));
+  assert.ok(textWarning("> 인용문\n\n" + "가".repeat(TEXT_LIMIT)).includes("16,000"));
+});
+
+test("commands stay in Orca while ordinary paths and quoted commands remain messages", () => {
+  for (const text of ["/clear", "/COMPACT  ", " /goal 새 목표", "/plan\n질문", "/permissions"])
+    assert.ok(textWarning(text).includes("Orca"));
+  for (const text of ["/tmp/file", "/new/path", "/clearer", "질문 /goal", "> /compact\n\n답장"])
+    assert.equal(textWarning(text), "");
 });
 
 test("recall keeps the text of human prompts and skips adjacent repeats and unsafe fragments", () => {

@@ -1,24 +1,13 @@
 import { createChangedAccess } from "./changed-access.mjs";
 import { createFind } from "./find.mjs";
-import { createSessionActions } from "./session-actions.mjs";
+import { createSessionActions, inspectSession } from "./session-actions.mjs";
 import { setTimeout as waitForHost } from "node:timers/promises";
 import { createHistoryDetails } from "./history-detail.mjs";
-import { createSlash } from "./slash.mjs";
-import { createQuestions } from "./questions.mjs";
-import {
-  localTargets,
-  nativeHistory,
-  tail,
-  queueActions,
-  stopTurn,
-  liveContext,
-} from "./native-chat.mjs";
+import { questionCard } from "./questions.mjs";
+import { chatScope, localTargets, nativeHistory, tail } from "./native-chat.mjs";
 import { imageService } from "./images.mjs";
 import { createPreviews } from "./attachment-preview.mjs";
-import { createUploads } from "./uploads.mjs";
-import { createOptions } from "./options.mjs";
 import { createOlder } from "./older.mjs";
-import { createFileSaves } from "./file-save.mjs";
 import { openChatFile } from "./file-open.mjs";
 import { createHash } from "node:crypto";
 
@@ -62,7 +51,7 @@ function pool(run) {
       Promise.resolve()
         .then(() => {
           check(job.signal);
-          return run(job.args);
+          return run(job.args, job.signal);
         })
         .then(job.resolve, job.reject)
         .finally(() => {
@@ -249,12 +238,7 @@ function history(id, result, limit) {
     ...(result.scope && result.question ? { question: result.question } : {}),
     ...(result.startedAt ? { startedAt: result.startedAt } : {}),
     ...(result.activity ? { activity: result.activity } : {}),
-    ...(result.turnKey ? { turnKey: result.turnKey } : {}),
     ...(result.activeTurn ? { activeTurn: result.activeTurn } : {}),
-    ...(result.live ? { live: true } : {}),
-    ...(result.live && result.promptSuggestion
-      ? { promptSuggestion: result.promptSuggestion }
-      : {}),
     truncated,
   };
   const version = createHash("sha256").update(JSON.stringify(page)).digest("hex");
@@ -268,7 +252,7 @@ function history(id, result, limit) {
   return { ...page, version, edge };
 }
 
-export function createGrid(run, native, live, cli, gridWorkspace, storage, openWorkspace) {
+export function createGrid(run, native, cli, gridWorkspace, openWorkspace) {
   const call = pool(run);
   const reads = new Map();
   const sends = new Map();
@@ -287,7 +271,6 @@ export function createGrid(run, native, live, cli, gridWorkspace, storage, openW
     }
     if (!listing) {
       listing = call(["list"])
-        .then((data) => sessionAction.overlay(data))
         .then((data) => {
           const bindings = new Map();
           const rows = inventory(data, bindings);
@@ -304,13 +287,8 @@ export function createGrid(run, native, live, cli, gridWorkspace, storage, openW
             const previous = cached?.owners.get(id);
             owners.set(id, previous?.key === key ? previous : { key, generation: ++generation });
           }
-          cached = { rows, targets, runtimeId: data.runtimeId, at: Date.now(), owners };
-          live?.reconcile(data.runtimeId, cached.targets);
+          cached = { rows, targets, at: Date.now(), owners };
           return rows;
-        })
-        .catch((error) => {
-          live?.offline?.();
-          throw error;
         })
         .finally(() => {
           listing = undefined;
@@ -334,38 +312,11 @@ export function createGrid(run, native, live, cli, gridWorkspace, storage, openW
     return cached?.targets.get(id);
   };
   const find = createFind(native, targetFor);
-  const sessionAction = createSessionActions(native, targetFor);
-  const options = createOptions(native, targetFor);
+  const sessionAction = createSessionActions(native, targetFor, cli);
   const details = createHistoryDetails(native, targetFor);
-  const slash = createSlash(native, targetFor);
-  const questions = createQuestions(native, targetFor, tail, storage, (...args) =>
-    uploads.resolve(...args),
-  );
-  async function answer(input, signal, caller) {
-    validate(input, ["id", "key", "nonce", "action", "answers"]);
-    check(signal);
-    return questions.answer(input, signal, caller);
-  }
   const previews = createPreviews(native, targetFor);
   const pages = createOlder(native, targetFor);
-  const checkLive = liveContext(native);
   const changes = createChangedAccess(native);
-  const save = createFileSaves(targetFor, native, cli, changes);
-  async function saveFile(input, signal, caller) {
-    validate(input, [
-      "id",
-      "scope",
-      "href",
-      "fromChange",
-      "revision",
-      "nonce",
-      "offset",
-      "size",
-      "content",
-    ]);
-    check(signal);
-    return save(input, signal, caller);
-  }
   async function openFile(input, signal, caller) {
     validate(input, ["id", "scope", "href", "fromChange", "destination"]);
     check(signal);
@@ -373,92 +324,31 @@ export function createGrid(run, native, live, cli, gridWorkspace, storage, openW
   }
   async function reveal(input, signal) {
     validate(input, ["id", "key"]);
-    const t = await targetFor(input.id, signal);
-    if (!t || !native || typeof input.key !== "string") throw failure("not_permitted");
-    const history = await native(
-      t.runtimeId,
-      "agentSession.history",
-      { sessionId: t.sessionId, direction: "tail", limit: 1 },
-      signal,
-    );
-    const page = history?.page;
+    if (!gridWorkspace || !openWorkspace || !cli || typeof input.key !== "string")
+      throw failure("not_permitted");
+    const { target, key } = await inspectSession(native, targetFor, input.id, signal);
+    if (key !== input.key) throw failure("conflict");
+    const wid = target.worktreeId;
+    const { worktree } = await cli(["worktree", "show", "--worktree", "id:" + wid], signal);
     if (
-      !history?.ok ||
-      page?.sessionId !== t.sessionId ||
-      createHash("sha256")
-        .update(JSON.stringify([t.runtimeId, t.sessionId, page.epoch, page.fence]))
-        .digest("hex") !== input.key
+      worktree?.id !== wid ||
+      (worktree.hostId && worktree.hostId !== "local") ||
+      worktree.runtimeOwnerEnvironmentId
     )
-      throw failure("conflict");
-    if (gridWorkspace && openWorkspace && cli) {
-      const wid = t.worktreeId;
-      const { worktree } = await cli(["worktree", "show", "--worktree", "id:" + wid], signal);
-      if (
-        worktree?.id !== wid ||
-        (worktree.hostId && worktree.hostId !== "local") ||
-        worktree.runtimeOwnerEnvironmentId
-      )
-        throw failure("not_permitted");
-      const target = worktree.identity?.key ? "identity:" + worktree.identity.key : wid;
-      const active = await gridWorkspace();
-      check(signal);
-      if (active !== target && active !== wid) {
-        await openWorkspace(target);
-        let matched = false;
-        for (const ms of [0, 75, 160, 300, 500]) {
-          if (ms) await waitForHost(ms);
-          check(signal);
-          const current = await gridWorkspace();
-          if (current === target || current === wid) {
-            matched = true;
-            break;
-          }
-          if (current && current !== active) break;
-        }
-        if (!matched) throw failure("conflict");
-      }
-    }
-    const r = await native(
-      t.runtimeId,
-      "session.tabs.activate",
-      { worktree: "id:" + t.worktreeId, tabId: "agent-session:" + t.sessionId },
-      signal,
-    );
-    if (
-      !r?.tabs?.some(
-        (row) =>
-          row.type === "agent-session" && row.id === r.activeTabId && row.sessionId === t.sessionId,
-      )
-    )
-      throw failure("action_failed");
-    return { opened: true };
-  }
-  const uploads = createUploads(native, targetFor);
-  async function stream(input, signal) {
-    if (input?.action === "connect" || input?.action === "auto")
-      await list({ fresh: true }, signal);
-    return live.configure(input, cached?.runtimeId);
-  }
-  async function stop(input, signal) {
-    validate(input, ["id", "turnKey"]);
-    return stopTurn(native, await targetFor(input.id, signal), input.turnKey, signal);
-  }
-  const act = queueActions(native, targetFor, uploads.resolve);
-  function queue(input, signal, caller) {
-    validate(input, [
-      "id",
-      "action",
-      "messageId",
-      "editId",
-      "key",
-      "fingerprint",
-      "text",
-      "batchKey",
-      "attachments",
-      "move",
-    ]);
+      throw failure("not_permitted");
+    const workspace = worktree.identity?.key ? "identity:" + worktree.identity.key : wid;
+    const active = await gridWorkspace();
     check(signal);
-    return act(input, signal, caller);
+    if (active === workspace || active === wid) return { opened: true };
+    await openWorkspace(workspace);
+    for (const ms of [0, 75, 160, 300, 500]) {
+      if (ms) await waitForHost(ms);
+      check(signal);
+      const current = await gridWorkspace();
+      if (current === workspace || current === wid) return { opened: true };
+      if (current && current !== active) break;
+    }
+    throw failure("conflict");
   }
   const images = imageService(native, async (id, signal) => {
     await requireChat(id, signal, false);
@@ -481,7 +371,6 @@ export function createGrid(run, native, live, cli, gridWorkspace, storage, openW
     previews.grant(caller, data, earlier);
     if (earlier)
       return { id: data.id, entries: data.entries, scope: data.scope, ...(older ? { older } : {}) };
-    questions.grant(caller, data);
     return data.version === ifVersion
       ? { id: data.id, version: data.version, unchanged: true }
       : { ...data, ...(older ? { older } : {}) };
@@ -511,7 +400,6 @@ export function createGrid(run, native, live, cli, gridWorkspace, storage, openW
       { ...page, hasNewer: true },
       previews,
     );
-    delete raw.queue;
     const data = history(input.id, raw, 200);
     const response = await deliverCurrent(owner, signal, data, target, caller, undefined, true);
     if (response.older === input.token) delete response.older;
@@ -528,22 +416,6 @@ export function createGrid(run, native, live, cli, gridWorkspace, storage, openW
     const owner = cached?.owners.get(id);
     if (!owner) throw failure("not_permitted");
     const target = cached.targets.get(id);
-    const frame = live?.watch(id, target, caller);
-    const livePage = frame && (await checkLive(target, frame, owner.generation));
-    checkOwner(id, owner);
-    if (livePage) {
-      const data = history(
-        id,
-        await nativeHistory(native, target, id, limit, images, livePage, previews, questions),
-        limit,
-      );
-      const response = await deliverCurrent(owner, signal, data, target, caller, ifVersion);
-      if (frame.liveRevision) {
-        live.confirm?.(id, caller, frame);
-        response.liveRevision = frame.liveRevision;
-      }
-      return response;
-    }
     const key = [owner.generation, limit].join("/");
     if (!reads.has(key)) {
       const fallback = () => {
@@ -552,9 +424,16 @@ export function createGrid(run, native, live, cli, gridWorkspace, storage, openW
       };
       const result = (
         target && native
-          ? nativeHistory(native, target, id, limit, images, undefined, previews, questions).catch(
-              fallback,
-            )
+          ? nativeHistory(
+              native,
+              target,
+              id,
+              limit,
+              images,
+              undefined,
+              previews,
+              questionCard,
+            ).catch(fallback)
           : fallback()
       )
         .then((data) => history(id, data, limit))
@@ -565,10 +444,34 @@ export function createGrid(run, native, live, cli, gridWorkspace, storage, openW
     return deliverCurrent(owner, signal, data, target, caller, ifVersion);
   }
 
+  async function requireSendTarget(id, scope, signal) {
+    const previous = cached?.owners.get(id);
+    await requireChat(id, signal, true);
+    const owner = cached.owners.get(id);
+    if (previous) checkOwner(id, previous);
+    const target = cached.targets.get(id);
+    if (target === null) throw failure("conflict");
+    if (target && native) {
+      let page;
+      try {
+        page = await tail(native, target, 1, signal);
+      } catch (error) {
+        if (scope || error?.code !== "unavailable") throw error;
+      }
+      if (page && (!page.epoch || chatScope(target, page.epoch) !== scope))
+        throw failure("conflict");
+    } else if (scope) throw failure("not_permitted");
+    while (listing) await listing;
+    check(signal);
+    checkOwner(id, owner);
+  }
+
   async function send(input, signal) {
-    validate(input, ["id", "text", "nonce"]);
-    const { id, text, nonce } = input;
+    validate(input, ["id", "text", "nonce", "steer", "scope"]);
+    const { id, text, nonce, steer = false, scope } = input;
     if (
+      (scope !== undefined && (typeof scope !== "string" || !/^[a-f0-9]{64}$/.test(scope))) ||
+      typeof steer !== "boolean" ||
       typeof nonce !== "string" ||
       !NONCE.test(nonce) ||
       typeof text !== "string" ||
@@ -579,7 +482,7 @@ export function createGrid(run, native, live, cli, gridWorkspace, storage, openW
     if (text.length > 16000) throw failure("too_large");
     check(signal);
     const digest = createHash("sha256")
-      .update(JSON.stringify([id, text]))
+      .update(JSON.stringify([id, text, steer, scope ?? null]))
       .digest("hex");
     const old = sends.get(nonce);
     if (old) {
@@ -595,9 +498,11 @@ export function createGrid(run, native, live, cli, gridWorkspace, storage, openW
     pending.add(id);
     const sent = { digest, finished: false };
     // Remember uncertain results as well: after a timeout the host may have accepted it.
-    sent.promise = requireChat(id, signal, true)
+    sent.promise = requireSendTarget(id, scope, signal)
       .then(async () => {
-        const result = await call(["send", "orca_session_id:" + id, "--text=" + text], signal);
+        const args = ["send", "orca_session_id:" + id, "--text=" + text];
+        if (steer) args.push("--now");
+        const result = await call(args, signal);
         if (
           result?.status !== "accepted" ||
           result.receipt?.kind !== "chat" ||
@@ -638,7 +543,7 @@ export function createGrid(run, native, live, cli, gridWorkspace, storage, openW
     if (waiting.size >= 2 || waiting.has(requestId)) throw failure("rate_limited");
     waiting.add(requestId);
     try {
-      const verdict = await run(["wait", requestId, "--timeout", "7"]);
+      const verdict = await run(["wait", requestId, "--timeout", "7"], signal);
       check(signal);
       if (verdict.requestId !== requestId || verdict.orcaSessionId !== id)
         throw failure("conflict");
@@ -663,23 +568,14 @@ export function createGrid(run, native, live, cli, gridWorkspace, storage, openW
     read,
     send,
     wait,
-    queue,
     image,
-    upload: uploads.upload,
-    sendFiles: uploads.send,
-    answer,
-    slash,
     historyDetail: details.read,
     find,
     sessionAction,
-    stream,
-    options,
     older,
     reveal,
     openFile,
-    saveFile,
     preview: previews.read,
     attachmentAction: previews.action,
-    stop,
   };
 }

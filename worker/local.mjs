@@ -5,39 +5,14 @@ import { createConnection } from "node:net";
 import { dirname, isAbsolute, join } from "node:path";
 import { failure } from "./grid.mjs";
 
-const methods = new Set([
-  "pairing.listDevices",
+// agent read has no history cursor, queue or attachment body.
+const historyReads = new Set([
   "agentSession.history",
   "agentSession.item",
   "agentSession.find",
-  "agentSession.createSupport",
-  "agentSession.create",
-  "agentSession.rename",
-  "agentSession.conversationCommand",
-  "agentSession.threadGoal",
-  "agentSession.options",
-  "agentSession.setOption",
-  "session.tabs.list",
-  "session.tabs.activate",
-  "agentSession.cancel",
-  "agentSession.send",
-  "agentSession.respondToQuestion",
-  "agentSession.skipAsyncQuestions",
-  "agentSessionAttachment.uploadStart",
-  "agentSessionAttachment.uploadAppend",
-  "agentSessionAttachment.uploadCommit",
-  "agentSessionAttachment.uploadAbort",
   "agentSessionAttachment.read",
   "agentSessionAttachment.readTextChunk",
   "files.readChatImage",
-  "files.writeIfUnchanged",
-  "agentSession.queuedMessageEditHold",
-  "agentSession.queuedMessageUpdate",
-  "agentSession.queuedMessageDelete",
-  "agentSession.queuedMessageMove",
-  "agentSession.queuedMessagesResume",
-  "agentSession.queuedMessageSend",
-  "agentSession.queuedMessagesSendAll",
 ]);
 
 function connection(runtimeId) {
@@ -85,27 +60,11 @@ function connection(runtimeId) {
   const sock = lstatSync(endpoint);
   if (!privateDir(socketDir) || !sock.isSocket() || sock.uid !== uid || sock.mode & 0o077)
     throw failure("unavailable");
-  const webSocket = metadata.transports?.find((t) => t.kind === "websocket")?.endpoint;
-  return { endpoint, authToken: metadata.authToken, webSocket, pid: metadata.pid };
-}
-function localPort(url) {
-  const m = /^ws:\/\/(?:127\.0\.0\.1|0\.0\.0\.0|localhost):([1-9][0-9]{0,4})\/?$/.exec(url);
-  if (!m || Number(m[1]) > 65535) throw failure("not_permitted");
-  return Number(m[1]);
-}
-export function localEndpoint(runtimeId) {
-  return localPort(connection(runtimeId).webSocket);
-}
-export function localDesktop(runtimeId) {
-  const { pid, webSocket } = connection(runtimeId);
-  if (!Number.isSafeInteger(pid) || pid < 2) throw failure("not_permitted");
-  // Existing remote users can already have a shared listener. Never widen it.
-  return { pid, port: localPort(webSocket), shared: webSocket.startsWith("ws://0.0.0.0:") };
+  return { endpoint, authToken: metadata.authToken };
 }
 
-// One request per local connection. A broken response never replays a mutation.
 export async function callNative(runtimeId, method, params, signal) {
-  if (!methods.has(method)) throw failure("not_permitted");
+  if (!historyReads.has(method)) throw failure("not_permitted");
   if (signal?.aborted) throw failure("cancelled");
   let target;
   try {
@@ -122,12 +81,7 @@ export async function callNative(runtimeId, method, params, signal) {
     const socket = createConnection(target.endpoint);
     let buffer = "",
       bytes = 0;
-    const timeout = setTimeout(
-      () => stop("timeout"),
-      ["agentSession.conversationCommand", "agentSession.threadGoal"].includes(method)
-        ? 90000
-        : 7000,
-    );
+    const timeout = setTimeout(() => stop("timeout"), 7000);
     const cancel = () => stop("cancelled");
     const stop = (code, result) => {
       clearTimeout(timeout);

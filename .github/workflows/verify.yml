@@ -9,7 +9,6 @@ permissions:
 
 jobs:
   verify:
-    # The automatic pairing and first-run tests exercise macOS-specific branches.
     runs-on: macos-latest
     timeout-minutes: 5
     steps:
@@ -23,8 +22,6 @@ jobs:
         run: >-
           node --experimental-transform-types --import ./tools/node-testing.mjs
           --test editor/*.test.ts worker/*.test.mjs
-      - name: Verify streaming sources and runtime
-        run: node tools/vendor/verify.mjs
       - name: Verify bundled editors and notices
         run: |
           node tools/vendor/monaco.mjs

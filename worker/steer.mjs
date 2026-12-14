@@ -1,20 +1,5 @@
 import { createHash } from "node:crypto";
 
-// The alternate delivery is meaningful only mid-turn. A command already
-// waiting for the next turn must remain ahead of later input.
-export function canSteerInput(page) {
-  return (
-    page.working === true &&
-    Array.isArray(page.actionablePromptIds) &&
-    page.actionablePromptIds.length === 0 &&
-    (page.queuedMessages === null ||
-      (Array.isArray(page.queuedMessages) &&
-        !page.queuedMessages.some(
-          (row) => row.state === "waiting" && !row.paused && row.body?.command !== undefined,
-        )))
-  );
-}
-
 // Queue projection and transcript projection must agree on who owns a steer.
 export function isSteeringMessage(row, agentWorking, queuePaused) {
   return (

@@ -9,9 +9,8 @@ declare module "orca" {
     "grid.sessionAction": {
       input:
         | { action: "info"; id: string }
-        | { action: "create"; id: string; token: string }
         | { action: "rename"; id: string; token: string; name: string };
-      output: Info | { created: string } | { renamed: true };
+      output: Info | { renamed: true };
     };
   }
 }
@@ -47,7 +46,6 @@ export const pinned = new Set<string>();
 const icons = {
   pin: "M12 17v5M5 17h14l-3-5V5l1-2H7l1 2v7Z",
   edit: "M12 20h9M4 16 17 3l4 4L8 20H4z",
-  new: "M8 12h8M12 8v8M6 3h12a3 3 0 0 1 3 3v11a3 3 0 0 1-3 3H9l-6 2V6a3 3 0 0 1 3-3",
   open: "M14 3h7v7m0-7L10 14m0-9H4v16h15v-7",
 };
 
@@ -57,7 +55,7 @@ export function sessionMenu(
   events: {
     canRun: () => boolean;
     pin: () => Promise<void>;
-    refresh: (id?: string) => Promise<void>;
+    refresh: () => Promise<void>;
     notify: (message: string) => void;
   },
 ) {
@@ -93,7 +91,7 @@ export function sessionMenu(
     }
   });
   let pending = false;
-  async function perform(kind: "open" | "create" | "rename" | "pin", name?: string) {
+  async function perform(kind: "open" | "rename" | "pin", name = "") {
     if (pending || !dialog.open) return;
     if (!events.canRun()) {
       dismiss();
@@ -112,23 +110,15 @@ export function sessionMenu(
         throw { code: "conflict" };
       if (kind === "open") {
         await orca.plugin.request("grid.reveal", { id, key: info.key });
-      } else if (kind === "rename") {
+      } else {
         const result = await orca.plugin.request("grid.sessionAction", {
           action: "rename",
           id,
           token: info.token,
-          name: name!,
+          name,
         });
         if (!("renamed" in result)) throw Error();
         await events.refresh();
-      } else {
-        const result = await orca.plugin.request("grid.sessionAction", {
-          action: "create",
-          id,
-          token: info.token,
-        });
-        if (!("created" in result)) throw Error();
-        await events.refresh(events.canRun() ? result.created : undefined);
       }
     } catch (error) {
       const code = (error as { code?: string })?.code;
@@ -137,13 +127,11 @@ export function sessionMenu(
           ? "세션이 바뀌었어요. 다시 선택하세요."
           : code === "not_permitted"
             ? "이 작업은 지원되는 로컬 채팅에서만 가능해요."
-            : kind === "create"
-              ? "새 채팅을 확인할 수 없어요. 다시 만들기 전에 원본 탭을 확인하세요."
-              : kind === "pin"
-                ? "고정 상태를 저장할 수 없어요."
-                : kind === "rename"
-                  ? "이름 변경을 확인할 수 없어요. 원본 채팅을 확인하세요."
-                  : "원본 채팅을 열 수 없어요.",
+            : kind === "pin"
+              ? "고정 상태를 저장할 수 없어요."
+              : kind === "rename"
+                ? "이름 변경을 확인할 수 없어요. 원본 채팅을 확인하세요."
+                : "원본 작업 공간을 열지 못했어요.",
       );
     }
   }
@@ -194,8 +182,7 @@ export function sessionMenu(
     };
     dialog.append(button);
   }
-  add("원본 채팅 열기", "open", () => void perform("open"));
-  add("새 채팅 · " + session.agent, "new", () => void perform("create"));
+  add("원본 작업 공간 열기", "open", () => void perform("open"));
   add("채팅 이름 변경", "edit", rename);
   add(pinned.has(id) ? "Grid 고정 해제" : "Grid에 고정", "pin", () => void perform("pin"));
   document.body.append(dialog);

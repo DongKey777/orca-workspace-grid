@@ -56,25 +56,6 @@ export function isAgentNotice(body) {
   return blocks.length === 1 && announced(body).some((agent) => validId(agent?.id));
 }
 
-// Keep names for children whose announcement has just left the live window.
-// A reset replaces the whole page, so these entries never cross conversations.
-export function retainedRoster(page, evicted, removed) {
-  const rows = new Map();
-  const forget = new Set(removed);
-  for (const row of page.subagentRoster ?? [])
-    if (validId(row.entry?.id) && !forget.has(row.itemId)) rows.set(row.entry.id, row);
-  for (const item of evicted) {
-    if (item.agentId != null) continue;
-    for (const entry of announced(item.body)) {
-      if (!validId(entry?.id)) continue;
-      rows.delete(entry.id);
-      const { itemId, sequence, revision } = item;
-      rows.set(entry.id, { itemId, sequence, revision, entry });
-    }
-  }
-  return [...rows.values()].slice(-200);
-}
-
 export function rosterFor(page) {
   const map = new Map();
   const sources = new Map();

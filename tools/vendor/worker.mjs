@@ -16,8 +16,6 @@ import { fileURLToPath } from "node:url";
 const root = realpathSync(fileURLToPath(new URL("../../", import.meta.url)));
 const output = "worker/entry.mjs";
 const main = "worker/main.mjs";
-// JXA receives run.toString() unchanged. The two upstream modules have their own integrity check.
-const external = ["./mac-pair.mjs", "./stream-runtime.mjs", "./stream-text.mjs"];
 const sha = (data) => createHash("sha256").update(data).digest("hex");
 
 function read(file) {
@@ -71,7 +69,6 @@ async function build(folder, { sources, digest }) {
     bundle: true,
     treeShaking: false,
     minify: false,
-    external,
     write: false,
     metafile: true,
   });
@@ -79,12 +76,8 @@ async function build(folder, { sources, digest }) {
   assert.equal(result.outputFiles.length, 1);
   const out = result.metafile.outputs[output];
   assert.deepEqual(out.exports.slice().sort(), ["deactivate", "default"]);
-  const imports = out.imports.filter(({ path }) => !isBuiltin(path)).map(({ path }) => path);
-  assert.deepEqual(imports.sort(), [...external].sort());
-  assert.deepEqual(
-    [...Object.keys(result.metafile.inputs), ...imports.map((f) => "worker/" + f.slice(2))].sort(),
-    sources,
-  );
+  assert.deepEqual(out.imports.filter(({ path }) => !isBuiltin(path)), []);
+  assert.deepEqual(Object.keys(result.metafile.inputs).sort(), sources);
   assert.equal(inputs().digest, digest, "Worker changed while building");
   const payload = result.outputFiles[0].contents;
   assert.ok(!Buffer.from(payload).includes(root), "Local path in worker bundle");

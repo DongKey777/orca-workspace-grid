@@ -16,7 +16,7 @@ import { button, dot, icon, subtitle, title } from "./view";
 export function createRail(
   pick: (s: Session) => void,
   close: () => void,
-  refresh: (id?: string) => Promise<void>,
+  refresh: () => Promise<void>,
 ) {
   const node = el("aside", "session-rail");
   node.setAttribute("aria-label", "그리드 세션");
@@ -179,8 +179,6 @@ export function createRail(
       more.setAttribute("aria-haspopup", "dialog");
       function menu() {
         if (!writable || sending.has(s.id)) return;
-        const index = active,
-          prior = slots[active];
         const canRun = () =>
           writable &&
           !sending.has(s.id) &&
@@ -199,12 +197,7 @@ export function createRail(
             return write;
           },
           notify,
-          refresh: async (id) => {
-            const replace = id && index === active && slots[active] === prior && !busy();
-            await refresh(replace ? id : undefined);
-            if (id && !slots.includes(id))
-              notify("새 채팅을 만들었어요. 세션 목록에서 선택하세요.");
-          },
+          refresh,
         });
       }
       more.onclick = (e) => {

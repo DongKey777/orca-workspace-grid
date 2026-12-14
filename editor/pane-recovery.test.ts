@@ -30,19 +30,18 @@ test("recovery recognizes only paths that belong to the current board", () => {
     [path],
   );
 });
-test("a restored draft has no grant, and only matching known content can bypass comparison", () => {
+test("a restored draft requires a fresh scope and compares the original hash", () => {
   const original = "a".repeat(64);
   const serialized = JSON.stringify({ ...source, original, revision: "old" });
   const draft = parseDraft(serialized, "")!;
   assert.deepEqual(draft, { text: "", source: { ...source, scope: "" }, original });
-  assert.equal(sameOriginal(draft, { text: "", revision: "new", contentHash: original }), true);
+  assert.equal(sameOriginal(draft, { text: "", contentHash: original }), true);
   assert.equal(
-    sameOriginal(draft, { text: "", revision: "new", contentHash: "b".repeat(64) }),
+    sameOriginal(draft, { text: "", contentHash: "b".repeat(64) }),
     false,
   );
-  assert.equal(sameOriginal(draft, { text: "", revision: "new" }), false);
   assert.equal(
-    sameOriginal({ ...draft, original: undefined }, { text: "", revision: "new" }),
+    sameOriginal({ ...draft, original: undefined }, { text: "", contentHash: original }),
     false,
   );
   for (const bad of [undefined, "", "[]", "null", JSON.stringify({ ...source, original: "short" })])

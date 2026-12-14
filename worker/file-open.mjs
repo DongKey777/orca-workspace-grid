@@ -292,37 +292,9 @@ async function resolveChatFile(input, signal, targetFor, native, cli, caller, ch
     check(signal);
     const owner = await changedOwner(path, cli, signal);
     check(signal);
-    return { ...owner, runtimeId, line, column };
+    return { ...owner, line, column };
   }
-  return { ...local, selector, runtimeId, line, column, worktreeId };
-}
-
-export async function readChatSide(input, signal, targetFor, native, cli, caller, changes) {
-  const { file, name, direct, selector, runtimeId, line, column, root } = await resolveChatFile(
-    input,
-    signal,
-    targetFor,
-    native,
-    cli,
-    caller,
-    changes,
-  );
-  if (unsafe.test(file)) refuse("invalid_params");
-  const target = {
-    path: file,
-    relative: name,
-    ...(line ? { line } : {}),
-    ...(column ? { column } : {}),
-  };
-  const grant = direct &&
-    typeof caller === "string" &&
-    caller && [caller, input.id, input.scope, input.href, selector, runtimeId];
-  const snapshot = await readSideFile(target, signal, grant).catch((error) => {
-    check(signal);
-    fileError(error);
-  });
-  check(signal);
-  return { ...snapshot, selector, runtimeId, root, direct };
+  return { ...local, selector, line, column, worktreeId };
 }
 
 export async function openChatFile(
@@ -334,36 +306,33 @@ export async function openChatFile(
   { gridWorkspace, launch = launchMacFile, caller, changes } = {},
 ) {
   const { destination = "editor" } = input;
+  if (!["side", "head", "editor", "system", "finder", "browser", "info"].includes(destination))
+    refuse("invalid_params");
+  const source = destination === "browser" ? await gridWorkspace?.() : undefined;
+  const { name, file, selector, line, column, worktreeId, external, root, direct } =
+    await resolveChatFile(input, signal, targetFor, native, cli, caller, changes);
   if (destination === "side" || destination === "head") {
-    const { preview, root, direct } = await readChatSide(
-      input,
-      signal,
-      targetFor,
-      native,
-      cli,
-      caller,
-      changes,
-    );
+    if (unsafe.test(file)) refuse("invalid_params");
+    const target = {
+      path: file,
+      relative: name,
+      ...(line ? { line } : {}),
+      ...(column ? { column } : {}),
+    };
+    const editable = destination === "side" && direct && typeof caller === "string" && !!caller;
+    const preview = await readSideFile(target, signal, editable).catch((error) => {
+      check(signal);
+      fileError(error);
+    });
+    check(signal);
     if (destination === "side") return preview;
     if (!direct || preview.kind !== "text") return { head: "unavailable" };
     return readGitHead(root, preview.path, signal);
   }
-  if (!["editor", "system", "finder", "browser", "info"].includes(destination))
-    refuse("invalid_params");
-  const source = destination === "browser" ? await gridWorkspace?.() : undefined;
-  const { name, file, selector, line, column, worktreeId, external } = await resolveChatFile(
-    input,
-    signal,
-    targetFor,
-    native,
-    cli,
-    caller,
-    changes,
-  );
   if (external) {
     // Info, Finder and browser launches must respect the same private file
     // checks as the side editor. Never execute scripts to produce a preview.
-    const { preview } = await readSideFile({ path: file, relative: name }, signal).catch(fileError);
+    const preview = await readSideFile({ path: file, relative: name }, signal).catch(fileError);
     if (preview.kind === "unsupported" && !preview.pdf) refuse("not_permitted", "file_unsupported");
     check(signal);
   }
@@ -373,8 +342,8 @@ export async function openChatFile(
   if (destination === "browser") {
     let pdf = false;
     if (!html && !bundle.test(file) && /\.pdf$/i.test(file)) {
-      const snapshot = await readSideFile({ path: file, relative: name }, signal).catch(fileError);
-      pdf = snapshot.preview.pdf === true;
+      const preview = await readSideFile({ path: file, relative: name }, signal).catch(fileError);
+      pdf = preview.pdf === true;
     }
     if ((!html && !pdf) || !source || typeof source !== "string")
       refuse("not_permitted", "file_unsupported");

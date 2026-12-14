@@ -14,7 +14,6 @@ function owner(target) {
 }
 
 export function historyBoundary(page) {
-  // Live batches can retire the first row without updating the snapshot's window.
   const first = page.items?.[0];
   if (first) return first.sequence;
   const cursor = page.window?.oldest ?? page.window?.nextCursor;

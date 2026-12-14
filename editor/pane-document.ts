@@ -1,4 +1,5 @@
 import { WorkingCopy, snapshot, type Snapshot, type WorkspaceSource } from "./file-edit";
+import { saveAs } from "./pane-actions";
 import { FileRecovery, sameOriginal, type FileDraft } from "./pane-recovery";
 import { loadSideFile, type SideFile, type FileSource } from "./side-file";
 
@@ -7,18 +8,17 @@ export function matchesFile(a: FileSource, b: FileSource, pathA: string, pathB: 
   return pathA === pathB;
 }
 
-// The path owns editor identity. Only a fresh authorized read grants save access.
 export class PaneDocument {
   copy?: WorkingCopy;
   draft?: FileDraft;
-  private timer?: ReturnType<typeof setTimeout>;
+  private exported?: string;
   private release?: FileRecovery;
   private checked = 0;
   private generation = 0;
   private resuming?: string;
   private disposed = false;
   private composing = false;
-  private inputDuringComposition = false;
+  busy = false;
   problem = "";
   constructor(
     public source: FileSource,
@@ -26,18 +26,16 @@ export class PaneDocument {
     private handlers: {
       notify: () => void;
       reload: () => void;
-      save: () => void;
-      autosave: () => boolean;
     },
   ) {}
-  get dirty() {
+  get modified() {
     return !!this.draft || !!this.copy?.dirty;
+  }
+  get dirty() {
+    return this.modified && this.text !== this.exported;
   }
   get warning() {
     return this.problem || (this.dirty ? this.release?.warning : "") || "";
-  }
-  get busy() {
-    return !!this.copy?.pending;
   }
   get text() {
     return this.copy?.text ?? (this.file.kind === "text" ? this.file.text : "");
@@ -65,21 +63,15 @@ export class PaneDocument {
   }
 
   private bind(source: WorkspaceSource, base: Snapshot) {
-    this.cancelAutosave();
     this.source = source;
     this.problem = "";
     const draft = this.draft;
     this.draft = undefined;
-    let previous = draft?.text ?? base.text;
-    const copy = new WorkingCopy(source, this.file.path, base, () => {
+    if (!draft) this.exported = undefined;
+    const copy = new WorkingCopy(source, base, () => {
       if (this.disposed || this.copy !== copy) return;
-      const edited = previous !== copy.text;
-      previous = copy.text;
-      this.release?.capture(copy);
-      if (edited) {
-        if (this.composing) this.inputDuringComposition = true;
-        else this.schedule();
-      }
+      if (copy.text === this.exported) void this.release?.clear();
+      else this.release?.capture(copy);
       this.handlers.notify();
     });
     this.copy = copy;
@@ -89,45 +81,30 @@ export class PaneDocument {
     }
   }
 
-  cancelAutosave() {
-    clearTimeout(this.timer);
-    this.timer = undefined;
-  }
   composition(active: boolean) {
     this.composing = active;
-    if (active) {
-      this.inputDuringComposition = false;
-      this.cancelAutosave();
-    } else if (this.inputDuringComposition) {
-      this.inputDuringComposition = false;
-      this.schedule();
+  }
+
+  async saveCopy() {
+    if (this.busy || this.disposed || this.file.kind !== "text") return "cancelled";
+    const text = this.text;
+    this.busy = true;
+    this.handlers.notify();
+    try {
+      const result = await saveAs(this.file.relative.split("/").at(-1)!, text);
+      if (result !== "saved") return result;
+      if (this.text === text && this.modified) {
+        this.exported = text;
+        await this.release?.clear();
+      }
+      return this.text === text ? "saved" : "changed";
+    } finally {
+      this.busy = false;
+      if (!this.disposed) this.handlers.notify();
     }
   }
-  private schedule() {
-    this.cancelAutosave();
-    if (
-      this.composing ||
-      this.problem ||
-      !this.handlers.autosave() ||
-      !this.copy?.canSave ||
-      this.copy.error
-    )
-      return;
-    this.timer = setTimeout(() => {
-      this.timer = undefined;
-      if (
-        !this.disposed &&
-        this.handlers.autosave() &&
-        this.copy?.canSave &&
-        !this.copy.error &&
-        !this.problem &&
-        !this.composing
-      )
-        this.handlers.save();
-    }, 1000);
-  }
+
   async discard() {
-    this.cancelAutosave();
     await this.release?.clear();
   }
   async flush() {
@@ -136,12 +113,9 @@ export class PaneDocument {
   stop() {
     this.disposed = true;
     this.generation++;
-    this.cancelAutosave();
     void this.flush();
   }
 
-  // An existing tab can be re-granted through a new local chat but never via
-  // a symlink, a read-only result or a path that changed under the request.
   update(source: WorkspaceSource, file: SideFile, explicitReload = false) {
     if (file.path !== this.file.path || this.busy || this.disposed) return;
     const base = snapshot(file);
@@ -198,10 +172,10 @@ export class PaneDocument {
       else this.handlers.notify();
     } catch {
       if (!current()) return;
-      this.resuming = undefined;
-      this.problem =
-        "원본 파일을 확인하지 못했어요. 채팅에서 파일을 다시 열거나 사본을 저장하세요.";
+      this.problem = "원본 파일을 확인하지 못했어요. 채팅에서 파일을 다시 여세요.";
       this.handlers.notify();
+    } finally {
+      if (this.resuming === scope) this.resuming = undefined;
     }
   }
 }

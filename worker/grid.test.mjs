@@ -288,3 +288,37 @@ test("distinguish identical workspace labels across projects without leaking rou
   assert.notEqual(left.disambiguator, right.disambiguator);
   assert.doesNotMatch(JSON.stringify(data), /private|repoA|checkout-/);
 });
+
+test("only an explicit steer adds --now, and retries cannot switch modes", async () => {
+  const sends = [];
+  const grid = createGrid((args) => {
+    if (args[0] === "list") return list();
+    sends.push(args);
+    return accepted(a);
+  });
+  const input = { ...message(), text: "> 원문\n\n--now\n한글 '인용'\n" };
+  for (const steer of ["true", null, 1, {}])
+    await assert.rejects(grid.send({ ...input, steer }), { code: "invalid_params" });
+  await assert.rejects(grid.send({ ...input, attachments: ["file"] }), { code: "invalid_params" });
+  await grid.send(input);
+  await grid.send({ ...input, steer: false });
+  await assert.rejects(grid.send({ ...input, steer: true }), { code: "conflict" });
+  const immediate = { ...input, nonce: randomUUID(), steer: true };
+  await grid.send(immediate);
+  await assert.rejects(grid.send({ ...immediate, steer: false }), { code: "conflict" });
+  assert.deepEqual(sends, [
+    ["send", "orca_session_id:" + a, "--text=" + input.text],
+    ["send", "orca_session_id:" + a, "--text=" + input.text, "--now"],
+  ]);
+});
+
+test("send refuses a visible id whose owner changed during the final inventory check", async () => {
+  const data = list();
+  const grid = createGrid(([verb]) => {
+    assert.equal(verb, "list");
+    return data;
+  });
+  await grid.list();
+  data.runtimeId = "another_runtime";
+  await assert.rejects(grid.send(message()), { code: "conflict" });
+});

@@ -2,13 +2,81 @@ import { parseReply } from "./reply";
 import type { Entry } from "./transcript";
 
 export const TEXT_LIMIT = 16000;
-const PASTE_BYTES = 32 * 1024;
 
-export function shouldAttachText(text: string, retained: number, limit = TEXT_LIMIT) {
-  if (!text) return false;
-  if (retained + text.length > limit || text.length >= PASTE_BYTES) return true;
-  // UTF-8 takes at most three bytes per UTF-16 code unit.
-  return text.length * 3 >= PASTE_BYTES && new TextEncoder().encode(text).length >= PASTE_BYTES;
+export function textWarning(text: string) {
+  if (text.length > TEXT_LIMIT) return "인용문을 포함해 16,000자 이내로 줄여 주세요.";
+  if (
+    /^\s*\/(?:clear|new|compact|goal|plan|default|model|effort|resume|fork|usage|mcp|permissions)(?:\s|$)/i.test(
+      text,
+    )
+  )
+    return "명령은 원본 Orca에서 실행하세요.";
+  return "";
+}
+
+export function protectPaste(
+  input: HTMLTextAreaElement,
+  compose: HTMLElement,
+  notice: (message: string) => void,
+) {
+  const fileHint = "파일은 원본 Orca에서 첨부하세요.";
+  function insert(event: Event, text: string, force = false) {
+    if (event.defaultPrevented || !event.cancelable || input.readOnly || input.disabled) return;
+    const retained = input.value.length - (input.selectionEnd - input.selectionStart);
+    const preserveSelectedText = retained + text.length > TEXT_LIMIT;
+    if (!force && !preserveSelectedText) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (!text) return;
+    const end = input.selectionEnd;
+    const start = preserveSelectedText ? end : input.selectionStart;
+    input.setRangeText(text, start, end, "end");
+    input.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText" }));
+  }
+  input.addEventListener("paste", (event) => {
+    const data = event.clipboardData;
+    if (!data || event.defaultPrevented || input.readOnly || input.disabled) return;
+    const files = data.files.length > 0;
+    const text = data.getData("text/plain");
+    insert(event, text, files);
+    if (files) notice(text ? "텍스트만 붙여넣었어요. " + fileHint : fileHint);
+  });
+  input.addEventListener("beforeinput", (event) => {
+    if (
+      !event.isComposing &&
+      event.data &&
+      event.data.length > 1 &&
+      ["insertText", "insertFromPaste", "insertFromDrop", "insertReplacementText"].includes(
+        event.inputType,
+      )
+    )
+      insert(event, event.data);
+  });
+  compose.addEventListener("dragover", (event) => {
+    const data = event.dataTransfer;
+    if (!data) return;
+    if (data.types.includes("Files")) {
+      event.preventDefault();
+      data.dropEffect = "none";
+    } else if (event.target !== input && data.types.includes("text/plain") && !input.disabled) {
+      event.preventDefault();
+      data.dropEffect = "copy";
+    }
+  });
+  compose.addEventListener("drop", (event) => {
+    const data = event.dataTransfer;
+    if (!data || event.defaultPrevented) return;
+    if (data.types.includes("Files")) {
+      event.preventDefault();
+      event.stopPropagation();
+      notice(fileHint);
+      return;
+    }
+    const text = data.getData("text/plain");
+    if (!text || input.disabled || input.readOnly) return;
+    if (event.target !== input) input.focus({ preventScroll: true });
+    insert(event, text, event.target !== input);
+  });
 }
 
 export function recallItems(entries: readonly (Entry & { recallable?: boolean })[]): string[] {

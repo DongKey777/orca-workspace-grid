@@ -1,6 +1,5 @@
 import { requestSlot } from "./requests";
 import { newId } from "./sync";
-import { base64 } from "./upload";
 
 type Kind = "chat" | "file";
 type Location = { kind: Kind; identity: string };
@@ -75,6 +74,14 @@ function batch(): Batch {
     reject = no;
   });
   return { resolve, reject, promise };
+}
+
+function base64(chunk: ArrayBuffer) {
+  const bytes = new Uint8Array(chunk);
+  let data = "";
+  for (let i = 0; i < bytes.length; i += 4096)
+    data += String.fromCharCode(...bytes.subarray(i, i + 4096));
+  return btoa(data);
 }
 
 const chunkBytes = 30 * 1024;

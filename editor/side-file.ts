@@ -13,7 +13,7 @@ export type SideFile = {
   line?: number;
   column?: number;
 } & (
-  | { kind: "text"; text: string; revision?: string; contentHash?: string }
+  | { kind: "text"; text: string; contentHash?: string }
   | { kind: "image"; mime: string; content: string }
   | { kind: "unsupported"; reason: "private" | "large" | "binary"; pdf?: boolean }
 );

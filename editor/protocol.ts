@@ -1,13 +1,10 @@
 import type { WorkerItem } from "./worker-dock";
-import type { QuestionPrompt, Answer } from "./questions";
+import type { QuestionPrompt } from "./questions";
 import type { Entry } from "./transcript";
 import type { SideFile } from "./side-file";
 import type { FileInfo, FileDestination } from "./file-menu";
-import type { SessionOptions } from "./options";
-import type { QueueAction, QueueCard } from "./queue";
+import type { QueueCard } from "./queue";
 export type QueueView = { key: string; cards: QueueCard[]; pause?: string };
-export type PromptSuggestion = { id: string; text: string };
-export type StreamWelcome = { show: true; auto: boolean; canSave: boolean };
 export type Session = {
   id: string;
   title: string;
@@ -19,15 +16,6 @@ export type Session = {
   agent: string;
   state: string;
   updatedAt: number;
-};
-export type ReplyAppend = {
-  id: string;
-  itemId: string;
-  role: "assistant" | "reasoning";
-  from: string;
-  to: string;
-  offset: number;
-  text: string;
 };
 export type OlderPage = { id: string; scope: string; older?: string; entries: Entry[] };
 export type History =
@@ -41,10 +29,7 @@ export type History =
       queue?: QueueView;
       startedAt?: number;
       activity?: string;
-      turnKey?: string;
       activeTurn?: string;
-      live?: boolean;
-      promptSuggestion?: PromptSuggestion;
       question?: QuestionPrompt;
       scope?: string;
       draftKey?: string;
@@ -53,52 +38,13 @@ export type History =
     }
   | { id: string; version: string; unchanged: true };
 declare module "orca" {
-  interface PluginPanelEvents {
-    "grid.changed": { ids: string[]; appends?: ReplyAppend[] };
-  }
   interface PluginRequests {
     "grid.toggle": { input: Record<string, never>; output: { outcome: string } };
     "grid.older": {
       input: { id: string; token: string };
       output: OlderPage;
     };
-    "grid.options": {
-      input:
-        | { id: string; action: "get" }
-        | {
-            id: string;
-            action: "set";
-            key: "model" | "effort" | "serviceTier" | "fastMode";
-            value: string;
-            version: string;
-          };
-      output: SessionOptions;
-    };
-    "grid.answer": {
-      input: {
-        id: string;
-        key: string;
-        nonce: string;
-        action: "answer" | "skip";
-        answers?: Answer[];
-      };
-      output: { accepted: true };
-    };
     "grid.reveal": { input: { id: string; key: string }; output: { opened: true } };
-    "grid.saveFile": {
-      input: {
-        id: string;
-        scope: string;
-        href: string;
-        fromChange?: true;
-        revision: string;
-        nonce: string;
-        size: number;
-        offset: number;
-        content: string;
-      };
-      output: { received: number; revision?: string; contentHash?: string };
-    };
     "grid.openFile": {
       input: {
         id: string;
@@ -119,50 +65,6 @@ declare module "orca" {
       output: FileInfo | { opened: true };
     };
     "grid.preview": { input: { key: string }; output: { text: string } };
-    "grid.visible": { input: { ids: string[] }; output: {} };
-    "grid.welcome": {
-      input: { action: "claim" | "shown" | "release" };
-      output: StreamWelcome | { show: false };
-    };
-    "grid.stream": {
-      input: {
-        action: "status" | "connect" | "disconnect" | "auto";
-        code?: string;
-        remember?: boolean;
-      };
-      output: {
-        connected: boolean;
-        saved: boolean;
-        configured: boolean;
-        canSave: boolean;
-        auto?: boolean;
-        issue?: string;
-      };
-    };
-    "grid.stop": { input: { id: string; turnKey: string }; output: { stopped: true } };
-    "grid.upload": {
-      input:
-        | { id: string; action: "start"; name: string; size: number }
-        | { id: string; action: "append"; token: string; offset: number; content: string }
-        | { id: string; action: "commit" | "abort"; token: string };
-      output: { token?: string; received?: number };
-    };
-    "grid.sendFiles": {
-      input: {
-        id: string;
-        text: string;
-        attachments: string[];
-        key: string;
-        nonce: string;
-        steer?: boolean;
-      };
-      output: {
-        id: string;
-        accepted: true;
-        requestId?: string;
-        delivery: "admitted_submitted" | "admitted_queued";
-      };
-    };
     "grid.image": {
       input: { key: string; offset: number; digest?: string };
       output: {
@@ -177,22 +79,7 @@ declare module "orca" {
     "grid.list": { input: { fresh?: boolean }; output: { sessions: Session[]; partial?: boolean } };
     "grid.read": {
       input: { id: string; limit: number; ifVersion?: string };
-      output: History & { liveRevision?: string };
-    };
-    "grid.queue": {
-      input: {
-        id: string;
-        key: string;
-        action: QueueAction;
-        messageId: string;
-        fingerprint: string;
-        editId: string;
-        batchKey?: string;
-        attachments?: (number | string)[];
-        move?: import("./queue").QueueMove;
-        text?: string;
-      };
-      output: { leaseMs?: number };
+      output: History;
     };
     "grid.wait": {
       input: { id: string; requestId: string };
@@ -201,7 +88,7 @@ declare module "orca" {
         | { id: string; done: false; stage: string; blockedOn?: string };
     };
     "grid.send": {
-      input: { id: string; text: string; nonce: string };
+      input: { id: string; text: string; nonce: string; steer?: boolean; scope?: string };
       output: {
         id: string;
         accepted: true;

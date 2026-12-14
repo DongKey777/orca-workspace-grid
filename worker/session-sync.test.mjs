@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { test } from "node:test";
 import { setImmediate as flush } from "node:timers/promises";
 import { createGrid } from "./grid.mjs";
@@ -64,7 +64,6 @@ function fixture(mode) {
       assert.equal(method, "agentSession.history");
       return waitOnce({ ok: true, page: page(sessionId) });
     },
-    mode === "live" ? { reconcile() {}, watch: (_, t) => page(t.sessionId) } : undefined,
   );
   return {
     agent,
@@ -79,7 +78,7 @@ function fixture(mode) {
   };
 }
 
-for (const mode of ["cli", "native", "live"]) {
+for (const mode of ["cli", "native"]) {
   test(mode + " isolates delayed history across changes to the same visible chat", async () => {
     const changes = {
       runtime: ({ data }) => {
@@ -156,4 +155,139 @@ test("changing the title or activity preserves coalescing", async () => {
   f.release();
   assert.deepEqual(await first, await second);
   assert.equal(f.count(), 1);
+});
+
+function workspaceFixture() {
+  const sessionId = "native_chat1";
+  const agent = {
+    kind: "chat",
+    agent: "codex",
+    hostId: "local",
+    worktreeId: "tree",
+    orcaSessionId: id,
+    paneKey: pane(sessionId),
+  };
+  const worktree = { id: "tree", hostId: "local", identity: { key: "local-tree" } };
+  const page = { sessionId, epoch: "epoch", fence: 1, items: [], queuedMessages: [] };
+  const state = { active: "grid" };
+  const opened = [];
+  const sends = [];
+  const grid = createGrid(
+    async (args) => {
+      if (args[0] === "send") {
+        sends.push(args);
+        return { status: "accepted", receipt: { kind: "chat", orcaSessionId: id } };
+      }
+      assert.deepEqual(args, ["list"]);
+      return { runtimeId: "host", agents: [agent, ...(state.extra ?? [])] };
+    },
+    async (runtime, method, fields) => {
+      assert.equal(runtime, "host");
+      assert.equal(method, "agentSession.history");
+      if (state.error) throw Object.assign(Error(state.error), { code: state.error });
+      assert.equal(fields.sessionId, page.sessionId);
+      if (state.hold) await state.hold.promise;
+      return { ok: true, page };
+    },
+    async (args) => {
+      assert.deepEqual(args, ["worktree", "show", "--worktree", "id:tree"]);
+      return { worktree };
+    },
+    async () => state.active,
+    async (workspace) => {
+      opened.push(workspace);
+      state.active = state.redirect ?? workspace;
+    },
+  );
+  return { grid, worktree, page, agent, opened, state, sends };
+}
+
+test("reveal opens only the verified workspace and leaves an already active workspace alone", async () => {
+  const { grid, state, opened } = workspaceFixture();
+  const { queue } = await grid.read({ id }, undefined, "panel");
+  const input = { id, key: queue.key };
+  assert.deepEqual(await grid.reveal(input), { opened: true });
+  await grid.reveal(input);
+  state.active = "tree";
+  await grid.reveal(input);
+  assert.deepEqual(opened, ["identity:local-tree"]);
+  state.active = "grid";
+  state.redirect = "unrelated";
+  await assert.rejects(grid.reveal(input), { code: "conflict" });
+});
+
+test("reveal rejects stale keys, unverified worktrees, foreign owners and arbitrary routes", async () => {
+  const { grid, worktree, agent, page, opened } = workspaceFixture();
+  const { key } = await grid.sessionAction({ id, action: "info" }, undefined, "panel");
+  const input = { id, key };
+  await assert.rejects(grid.reveal({ ...input, workspaceId: "other" }), { code: "invalid_params" });
+  await assert.rejects(grid.reveal({ ...input, key: "stale" }), { code: "conflict" });
+  page.fence++;
+  await assert.rejects(grid.reveal(input), { code: "conflict" });
+  page.fence--;
+  worktree.id = "other";
+  await assert.rejects(grid.reveal(input), { code: "not_permitted" });
+  worktree.id = "tree";
+  worktree.hostId = "foreign";
+  await assert.rejects(grid.reveal(input), { code: "not_permitted" });
+  worktree.hostId = "local";
+  worktree.runtimeOwnerEnvironmentId = "remote-runtime";
+  await assert.rejects(grid.reveal(input), { code: "not_permitted" });
+  delete worktree.runtimeOwnerEnvironmentId;
+  agent.hostId = "remote";
+  await assert.rejects(grid.reveal(input), { code: "not_permitted" });
+  assert.deepEqual(opened, []);
+});
+
+test("a scoped send survives queue updates but rejects replacement conversations and nonce changes", async () => {
+  const { grid, agent, page, sends } = workspaceFixture();
+  const { scope } = await grid.read({ id }, undefined, "panel");
+  const input = { id, scope, text: "인용한 대화", nonce: randomUUID(), steer: true };
+  page.fence++;
+  assert.equal((await grid.send(input)).accepted, true);
+  await assert.rejects(grid.send({ ...input, scope: "0".repeat(64) }), { code: "conflict" });
+  page.epoch = "different";
+  await assert.rejects(grid.send({ ...input, nonce: randomUUID() }), { code: "conflict" });
+  page.epoch = "epoch";
+  page.sessionId = "native_chat2";
+  agent.paneKey = pane(page.sessionId);
+  await grid.list({ fresh: true });
+  await assert.rejects(grid.send({ ...input, nonce: randomUUID() }), { code: "conflict" });
+  assert.deepEqual(sends, [["send", "orca_session_id:" + id, "--text=" + input.text, "--now"]]);
+});
+
+test("an available structured chat requires its scope and cannot be downgraded on errors", async () => {
+  const { grid, agent, state, sends } = workspaceFixture();
+  const { scope } = await grid.read({ id }, undefined, "panel");
+  const send = (value) => grid.send({ id, text: "본문", nonce: randomUUID(), scope: value });
+  for (const invalid of [null, "", true, "malformed", "g".repeat(64)])
+    await assert.rejects(send(invalid), { code: "invalid_params" });
+  await assert.rejects(send(), { code: "conflict" });
+  state.error = "not_permitted";
+  await assert.rejects(send(), { code: "not_permitted" });
+  state.error = "unavailable";
+  await assert.rejects(send(scope), { code: "unavailable" });
+  assert.equal((await send()).accepted, true);
+  state.error = undefined;
+  state.extra = [{ ...agent, paneKey: pane("native_chat2") }];
+  await grid.list({ fresh: true });
+  await assert.rejects(send(), { code: "conflict" });
+  state.extra = [];
+  agent.hostId = "remote";
+  await grid.list({ fresh: true });
+  await assert.rejects(send(scope), { code: "not_permitted" });
+  assert.deepEqual(sends, [["send", "orca_session_id:" + id, "--text=본문"]]);
+});
+
+test("an inventory change during the send scope check prevents dispatch", async () => {
+  const { grid, agent, state, sends } = workspaceFixture();
+  const { scope } = await grid.read({ id }, undefined, "panel");
+  state.hold = Promise.withResolvers();
+  const pending = grid.send({ id, text: "새 메시지", scope, nonce: randomUUID() });
+  await flush();
+  agent.worktreeId = "other-tree";
+  await grid.list({ fresh: true });
+  state.hold.resolve();
+  await assert.rejects(pending, { code: "conflict" });
+  assert.deepEqual(sends, []);
 });

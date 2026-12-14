@@ -1,20 +1,17 @@
 import { element as el } from "./markdown";
-import { glyph } from "./glyph";
 
 export function fileOptions(
   owner: HTMLElement,
-  items: { name: string; checked?: boolean; run: () => void }[],
+  items: { name: string; run: () => void }[],
 ) {
   const menu = el("div", "pane-options");
   menu.popover = "auto";
   menu.setAttribute("role", "menu");
-  for (const { name, checked, run } of items) {
+  for (const { name, run } of items) {
     const button = el("button");
     button.type = "button";
-    button.setAttribute("role", checked === undefined ? "menuitem" : "menuitemcheckbox");
-    if (checked !== undefined) button.setAttribute("aria-checked", String(checked));
+    button.setAttribute("role", "menuitem");
     button.append(el("span", "clip", name));
-    if (checked) button.append(glyph("M20 6 9 17l-5-5"));
     button.onclick = (e) => {
       if (e.isTrusted) {
         menu.hidePopover();
@@ -50,7 +47,7 @@ export function copyName(name: string) {
 
 export async function saveAs(name: string, text: string) {
   try {
-    if (!orca.files?.saveAs) throw Error();
+    if (!orca.files?.saveAs) return "failed";
     const result = await orca.files.saveAs({
       suggestedName: copyName(name),
       data: text,
@@ -65,7 +62,6 @@ export async function saveAs(name: string, text: string) {
 export const paneActionsCss = `
 .pane-options{inset:auto;margin:0;padding:4px;width:min(230px,calc(100vw - 12px));border-radius:8px;background:var(--orca-popover,var(--bg));color:var(--orca-popover-foreground,var(--fg));box-shadow:0 5px 25px #0002;border:1px solid var(--line)}
 .pane-options button{display:flex;min-height:30px;width:100%;justify-content:space-between;text-align:left;padding:5px 8px;font:13px/1.4 var(--app-font)}
-.pane-options button[aria-checked]{border-top:1px solid var(--line);margin-top:3px}
 .file-pane .file-note.tip{color:var(--muted)}
 .file-tab.dirty .icon{color:var(--fg)}
 @container(max-width:370px){.file-tools .file-copy,.file-tools .pane-reload,.file-tools .pane-external{display:none}}

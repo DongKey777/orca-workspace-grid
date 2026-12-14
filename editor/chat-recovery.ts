@@ -1,24 +1,43 @@
 import { backupFor } from "./backup";
 import { hasDraft, type Draft } from "./drafts";
-import type { Attachment } from "./attachments";
 
 type RecordState = {
   box: ReturnType<typeof backupFor>;
   version: number;
   ready: Promise<void>;
   writing?: Promise<void>;
-  encoding?: Promise<void>;
 };
 const states = new WeakMap<Draft, RecordState>();
-const pasted = new WeakMap<File, Promise<string>>();
-type Stored = {
-  text: string;
-  reply?: Draft["reply"];
-  position?: Draft["position"];
+type Stored = Pick<Draft, "text" | "reply" | "position" | "uncertain" | "reviewAttachments"> & {
   pasted?: string[];
   reattach?: boolean;
-  uncertain?: boolean;
 };
+
+export function parseChatDraft(raw: string): Draft {
+  const next: Stored = JSON.parse(raw);
+  if (typeof next?.text !== "string") throw Error("invalid draft");
+  const draft: Draft = { text: next.text };
+  if (
+    Array.isArray(next.position) &&
+    next.position.length === 2 &&
+    next.position.every((value) => Number.isSafeInteger(value) && value >= 0)
+  )
+    draft.position = next.position;
+  if (
+    next.reply &&
+    (next.reply.author === "assistant" || next.reply.author === "user") &&
+    typeof next.reply.text === "string"
+  )
+    draft.reply = { author: next.reply.author, text: next.reply.text };
+  if (next.uncertain) draft.uncertain = true;
+  if (Array.isArray(next.pasted) && next.pasted.length) {
+    if (!next.pasted.every((text) => typeof text === "string")) throw Error("invalid paste");
+    draft.text = [draft.text, ...next.pasted].filter(Boolean).join("\n\n");
+    draft.reviewAttachments = true;
+  }
+  if (next.reattach || next.reviewAttachments) draft.reviewAttachments = true;
+  return draft;
+}
 
 export function restoreChat(draft: Draft, identity: string) {
   const prior = states.get(draft);
@@ -30,38 +49,12 @@ export function restoreChat(draft: Draft, identity: string) {
     .read()
     .then((raw) => {
       if (!raw || state.version || hasDraft(draft)) return;
-      const next: Stored = JSON.parse(raw);
-      if (typeof next.text !== "string") return;
-      draft.text = next.text;
-      draft.position = next.position;
-      if (
-        next.reply &&
-        (next.reply.author === "assistant" || next.reply.author === "user") &&
-        typeof next.reply.text === "string"
-      )
-        draft.reply = next.reply;
-      draft.files = (next.pasted ?? []).map((text) => ({
-        kind: "new",
-        file: new File([text], "붙여넣은 텍스트.txt", { type: "text/plain;charset=utf-8" }),
-        pastedText: true,
-      }));
-      if (next.uncertain) {
-        draft.uncertain = true;
-        draft.note = "이전 전송 결과를 확인한 뒤 다시 보내세요.";
-      } else if (next.reattach) draft.note = "초안을 복원했어요. 첨부 파일을 다시 선택하세요.";
+      Object.assign(draft, parseChatDraft(raw));
     })
     .catch(() => {
       if (!state.version) draft.note = "저장된 초안을 읽지 못했어요.";
     });
   return state.ready;
-}
-function pastedBody(item: Extract<Attachment, { kind: "new" }>) {
-  let task = pasted.get(item.file);
-  if (!task) {
-    task = item.file.text();
-    pasted.set(item.file, task);
-  }
-  return task;
 }
 
 export function backUpChat(draft: Draft, warning: (text: string) => void) {
@@ -71,60 +64,34 @@ export function backUpChat(draft: Draft, warning: (text: string) => void) {
   const notify = (message: string) => {
     if (version === state.version) warning(message);
   };
-  const issue = (error: unknown) =>
-    notify(
-      (error as { code?: string })?.code === "conflict"
-        ? "다른 창에서 초안이 바뀌어 이 창의 내용을 저장하지 못했어요."
-        : "초안을 백업하지 못했어요. 닫기 전에 내용을 복사하세요.",
-    );
-  function store(value?: string) {
-    if (!state || version !== state.version) return;
-    state.writing = state.box
-      .write(value)
-      .then(() => {
-        notify(
-          value && !state.box.persistent
-            ? "암호화 저장소를 사용할 수 없어 초안은 현재 실행 중에만 유지돼요."
-            : "",
-        );
-      })
-      .catch(issue);
-  }
-  if (!hasDraft(draft)) {
-    store();
-    return;
-  }
   const data: Stored = {
     text: draft.text,
     position: draft.position,
     reply: draft.reply,
     uncertain: draft.uncertain,
+    reviewAttachments: draft.reviewAttachments,
   };
-  const files = draft.files.filter(
-    (f): f is Extract<Attachment, { kind: "new" }> => f.kind === "new" && !!f.pastedText,
-  );
-  if (files.length !== draft.files.length) data.reattach = true;
-  if (!files.length) {
-    store(JSON.stringify(data));
-    return;
-  }
-  state.encoding = Promise.all(files.map(pastedBody))
-    .then((texts) => {
-      if (version !== state.version) return;
-      const packed = JSON.stringify({ ...data, pasted: texts });
-      if (new TextEncoder().encode(packed).length > 512 * 1024) {
-        store(JSON.stringify({ ...data, reattach: true }));
-        notify("붙여넣은 파일이 커서 초안에는 본문만 저장돼요.");
-        return;
-      }
-      store(packed);
+  const value = hasDraft(draft) ? JSON.stringify(data) : undefined;
+  state.writing = state.box
+    .write(value)
+    .then(() => {
+      notify(
+        value && !state.box.persistent
+          ? "암호화 저장소를 사용할 수 없어 초안은 현재 실행 중에만 유지돼요."
+          : "",
+      );
     })
-    .catch(issue);
+    .catch((error) => {
+      notify(
+        error?.code === "conflict"
+          ? "다른 창에서 초안이 바뀌어 이 창의 내용을 저장하지 못했어요."
+          : "초안을 백업하지 못했어요. 닫기 전에 내용을 복사하세요.",
+      );
+    });
 }
 export async function flushChat(draft: Draft) {
   const state = states.get(draft);
   if (!state) return;
-  if (state.encoding) await state.encoding;
   await state.box.flush().catch(() => {});
   await state.writing;
 }

@@ -12,7 +12,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 REQUIRED = {
-    "LICENSE", "README.md", "Geist-OFL.txt", "STREAM-NOTICES.txt",
+    "LICENSE", "README.md", "SECURITY.md", "STREAMING.md", "Geist-OFL.txt",
     "grid.png", "tsconfig.json", "empty.workspace-grid", "orca-plugin.json",
     ".gitignore", ".gitattributes", "editor/main.ts", "editor/Geist-Variable.woff2",
     "editor/monaco-local.mjs", "editor/monaco-assets.mjs", "editor/monaco-local.d.mts",
@@ -20,10 +20,23 @@ REQUIRED = {
     "MONACO-NOTICES.txt", "RICH-NOTICES.txt",
     "worker/entry.mjs", "editor/md-math.mjs", "editor/md-diagram.mjs", "MD-NOTICES.txt",
     "editor/md-math.d.mts", "editor/md-diagram.d.mts",
-    "worker/main.mjs", "worker/stream-runtime.mjs", "worker/stream-text.mjs",
+    "worker/main.mjs", "worker/cli.mjs", "worker/local.mjs",
 }
-OPTIONAL = {"STREAMING.md", "SECURITY.md"}
 FOLDERS = {"editor": {".ts", ".woff2"}, "worker": {".mjs"}, "docs": {".md", ".png"}}
+RETIRED_WORKERS = {
+    "auto-pair", "mac-pair", "stream", "stream-client", "stream-runtime",
+    "stream-text", "live-append", "welcome",
+}
+RETIRED_ACCESS = re.compile(
+    rb"osascript|AXUIElement|orca://pair|grid-local-v1:|grid\.(?:stream|welcome)\b"
+)
+PRIVATE_METHOD = re.compile(
+    rb"""["'`]((?:agentSession(?:Attachment)?|files|pairing|session\.tabs)\.[^"'\s`]*)["'`]"""
+)
+DISCLOSED_READS = {
+    b"agentSession.history", b"agentSession.item", b"agentSession.find",
+    b"agentSessionAttachment.read", b"agentSessionAttachment.readTextChunk", b"files.readChatImage",
+}
 PRIVATE_PATH = re.compile(
     rb"""(?i)(?:^|[\s"'=:(\[])(?:/Users/|/home/|[a-z]:[\\/]+Users[\\/]+)([\w.-]+)"""
 )
@@ -51,6 +64,14 @@ def check_file(name, data):
     for user in PRIVATE_PATH.findall(data):
         if ".test." not in leaf or user not in (b"example", b"test"):
             raise ValueError(f"Personal path in {name!r}")
+    if parts[0] == "worker" and leaf.partition(".")[0] in RETIRED_WORKERS:
+        raise ValueError(f"Retired worker in release: {name!r}")
+    plugin_code = (parts[0] == "worker" and leaf.endswith(".mjs")) or (
+        parts[0] == "editor" and leaf.endswith(".ts")
+    )
+    if plugin_code and not leaf.endswith((".test.mjs", ".test.ts")):
+        if RETIRED_ACCESS.search(data) or set(PRIVATE_METHOD.findall(data)) - DISCLOSED_READS:
+            raise ValueError(f"Retired access or undisclosed private method in {name!r}")
 
 
 def read_file(root, name):
@@ -89,7 +110,7 @@ def check_index(root):
 def collect(root):
     root = root.resolve()
     tracked = check_index(root)
-    names = REQUIRED | {n for n in OPTIONAL if (root / n).exists() or (root / n).is_symlink()}
+    names = REQUIRED.copy()
     for folder, suffixes in FOLDERS.items():
         path = root / folder
         if path.is_symlink():
@@ -103,7 +124,8 @@ def collect(root):
         raise ValueError(f"Untracked release files: {sorted(names - tracked)!r}")
     manifest = json.loads(files["orca-plugin.json"])
     version = manifest.get("version")
-    if (manifest.get("id") != "workspace-grid" or not isinstance(version, str)
+    if (manifest.get("id") != "workspace-grid" or manifest.get("main") != "worker/entry.mjs"
+            or not isinstance(version, str)
             or not re.fullmatch(r"\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?", version, re.ASCII)):
         raise ValueError("Invalid Workspace Grid manifest or version")
     if json.loads(files["empty.workspace-grid"]) != {"version": 1, "slots": [None] * 3, "splits": {}}:
@@ -120,7 +142,7 @@ def build(root, check=False):
             info = zipfile.ZipInfo(member, (1980, 1, 1, 0, 0, 0))
             info.create_system = 3
             info.external_attr = 0o100644 << 16
-            archive.writestr(info, data)
+            archive.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=6)
     with zipfile.ZipFile(buffer) as archive:
         if archive.namelist() != list(files) or any(archive.read(k) != v for k, v in files.items()):
             raise ValueError("Archive does not match source files")
